@@ -249,6 +249,17 @@ pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
 }
 
+static HIDE_TITLE_INTERFACE: AtomicBool = AtomicBool::new(false);
+
+/// Hides the title's separate interface plane behind the settings panel.
+pub fn set_hide_title_interface(hide: bool) {
+    HIDE_TITLE_INTERFACE.store(hide, Ordering::Release);
+}
+
+pub(crate) fn hide_title_interface() -> bool {
+    HIDE_TITLE_INTERFACE.load(Ordering::Acquire)
+}
+
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
 /// pixel of space on either side and below it.
 const CELL_W: u32 = 12;
