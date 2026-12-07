@@ -175,6 +175,12 @@ pub fn run(
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
     if build.is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3) {
+        // The one script-event hook, before any module registers a receiver:
+        // the pause menu's entry and Exit Game (#613) share it.
+        // SAFETY: the recognized title image is mapped and has not started yet.
+        if let Err(why) = unsafe { larp_hle::scriptevents::install(&image) } {
+            tracing::warn!(why, "script events: shared dispatcher skipped");
+        }
         // SAFETY: the recognized title image is mapped and has not started yet.
         if let Err(why) = unsafe { larp_hle::settings::pause::install(&image) } {
             tracing::warn!(why, "pause menu: script event receiver skipped");

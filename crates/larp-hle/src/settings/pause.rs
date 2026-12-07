@@ -11,25 +11,19 @@ use larp_loader::{
     detour,
 };
 
-// Series 1.0.2.1: StateDispatchScriptEvent::Enter, slot 8.
-// The same binding is used by ReVIctory's GPL-3.0-or-later exit_game module.
-const EVENT_SLOT: u32 = 0x062f_1010;
-const ENTER_RVA: u32 = 0x027d_d320;
-const EVENT_HASH_OFFSET: usize = 0x20;
+// Series 1.0.2.1: the pause menu's own resources, found by content hash.
 const OPEN_LARP_SETTINGS: u32 = 0xb7feaa4a;
-
-type Enter = unsafe extern "system" fn(*mut u8);
-
-static ORIGINAL: OnceLock<Enter> = OnceLock::new();
 const LABEL_KEY: u32 = 0x53860577;
 // The stock pause row's PM_INDX_SET text key, resolved by the game's language.
 const SETTINGS_LABEL_KEY: u32 = 0x2226fb22;
 static LABELS: Mutex<Vec<std::ffi::CString>> = Mutex::new(Vec::new());
+type DestroyReader = unsafe extern "system" fn(*mut u8);
+static ORIGINAL_DESTROY: AtomicUsize = AtomicUsize::new(0);
 type LookupText = unsafe extern "system" fn(*mut u8, u32, u32) -> *const std::ffi::c_char;
 static ORIGINAL_LOOKUP: AtomicUsize = AtomicUsize::new(0);
 type ReadStream = unsafe extern "system" fn(*mut u64, *mut u8, u32) -> u32;
 static READ_STREAM: OnceLock<ReadStream> = OnceLock::new();
-static STREAMS: Mutex<Vec<Box<[u64; 6]>>> = Mutex::new(Vec::new());
+static STREAMS: Mutex<Vec<(Box<[u64; 6]>, Vec<u8>)>> = Mutex::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Installs the action receiver before the title executes.
@@ -37,27 +31,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// # Safety
 ///
 /// The image must be the mapped, relocated Series 1.0.2.1 build. No title
-/// thread may use the dispatch slot until this returns.
+/// thread may use the resources or the script event slot until this returns.
 pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
-    let entry = image
-        .code_address(ENTER_RVA)
-        .map_err(|_| "invalid event entry")?;
-    // SAFETY: the title is not running and the slot address is image-checked.
-    if unsafe { image.read_pointer(EVENT_SLOT) }.ok() != Some(entry) {
-        return Err("unexpected pause event dispatch slot");
-    }
-    let prologue = [
-        0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x7c, 0x24, 0x20,
-    ];
-    // SAFETY: the caller identified the image, and the entry is validated.
-    if unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) } != prologue {
-        return Err("unexpected pause event dispatcher");
-    }
-    // SAFETY: we checked the entry against the known dispatcher's address and code.
-    let original = unsafe { std::mem::transmute::<usize, Enter>(entry) };
-    ORIGINAL
-        .set(original)
-        .map_err(|_| "pause receiver already installed")?;
     let read = image
         .code_address(0x051d_2260)
         .map_err(|_| "invalid RBF stream reader")?;
@@ -66,18 +41,17 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
     READ_STREAM
         .set(read)
         .map_err(|_| "pause resource reader already configured")?;
-    // SAFETY: the slot is checked and the title is not running.
-    unsafe { image.write_pointer(EVENT_SLOT, entered as *const () as usize) }
-        .map_err(|_| "failed to install pause event receiver")?;
     let destructor = image
         .code_address(0x0164_2120)
         .map_err(|_| "invalid RBF reader destructor")?;
     // SAFETY: the title is stopped and the entry's whole instructions are checked.
     unsafe {
-        callhook::hook_entry(
+        detour(
             destructor,
             &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28],
-            release_rbf_stream,
+            &[],
+            destroy_rbf_reader as *const () as usize,
+            &ORIGINAL_DESTROY,
         )
     }
     .map_err(|_| "failed to hook RBF reader destructor")?;
@@ -108,6 +82,8 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
             .map_err(|_| "failed to trace RBF input stream")?;
     }
     ACTIVE.store(true, Ordering::Release);
+    // The pause menu's own open event, through the shared dispatcher.
+    crate::scriptevents::register(takes_event);
     Ok(())
 }
 
@@ -181,24 +157,46 @@ unsafe extern "C" fn observe_rbf_stream(regs: *mut Regs) {
         );
         resource.patched.get_or_init(|| patched)
     };
+    // The patched bytes are shared and immutable, so the shadow gets its own
+    // copy as the buffer: the title's reader refills through `fields[2]` up to
+    // `fields[5]` and writes the cursor and filled length at `fields[4]`, so
+    // it must never be handed the shared resource. Filled length and capacity
+    // are the patched length, which keeps `size <= capacity` and means a
+    // refill can never write past it.
+    let mut buffer = patched.to_vec();
     let mut shadow = Box::new(fields);
-    shadow[2] = patched.as_ptr() as u64;
-    shadow[4] = ((patched.len() as u64) << 32) | u64::from(position);
+    shadow[2] = buffer.as_mut_ptr() as u64;
+    shadow[4] = ((buffer.len() as u64) << 32) | u64::from(position);
+    shadow[5] = buffer.len() as u64;
     // SAFETY: the constructor stores argument two as its input stream.
     unsafe { (*regs).rdx = shadow.as_ptr() as u64 };
     STREAMS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(shadow);
+        .push((shadow, buffer));
 }
 
-unsafe extern "C" fn release_rbf_stream(regs: *mut Regs) {
-    // SAFETY: the destructor takes a live reader with its stream at offset 8.
-    let stream = unsafe { ((*regs).rcx as *const u64).add(1).read_unaligned() };
+unsafe extern "system" fn destroy_rbf_reader(reader: *mut u8) {
+    // SAFETY: the destructor is called with a live reader, whose input stream
+    // is the pointer at offset 8.
+    let stream = if reader.is_null() {
+        0
+    } else {
+        unsafe { reader.cast::<u64>().add(1).read_unaligned() }
+    };
+    let original = ORIGINAL_DESTROY.load(Ordering::Acquire);
+    // SAFETY: the function the detour displaced, called as the title would.
+    unsafe { std::mem::transmute::<usize, DestroyReader>(original)(reader) };
+    // The original destructor has finished with the reader; only now can the
+    // shadow stream it still points at be dropped.
+    release_shadow_stream(stream);
+}
+
+fn release_shadow_stream(stream: u64) {
     let mut streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(index) = streams
         .iter()
-        .position(|shadow| shadow.as_ptr() as u64 == stream)
+        .position(|(shadow, _)| shadow.as_ptr() as u64 == stream)
     {
         streams.swap_remove(index);
     }
@@ -265,16 +263,14 @@ fn localized_label(stock: &[u8]) -> *const std::ffi::c_char {
     }
 }
 
-unsafe extern "system" fn entered(state: *mut u8) {
-    // SAFETY: slot 8 is called with the title's live script event state.
-    let event = unsafe { state.add(EVENT_HASH_OFFSET).cast::<u32>().read_unaligned() };
+/// Takes the pause menu's own open event; every other event is the title's.
+fn takes_event(event: u32) -> bool {
     if ACTIVE.load(Ordering::Acquire) && event == OPEN_LARP_SETTINGS {
         tracing::info!("pause menu: opening LARP settings");
         super::menu::request_open();
-    } else if let Some(original) = ORIGINAL.get() {
-        // SAFETY: this is the original entry and the title's own argument.
-        unsafe { original(state) };
+        return true;
     }
+    false
 }
 
 #[cfg(test)]
@@ -294,5 +290,25 @@ mod tests {
             assert_eq!(unsafe { CStr::from_ptr(label) }, expected);
             assert_eq!(localized_label(stock.to_bytes()), label);
         }
+    }
+
+    #[test]
+    fn the_shadow_stream_outlives_the_original_destructor() {
+        let mut shadow = Box::new([0u64; 6]);
+        let stream = shadow.as_ptr() as u64;
+        let buffer = vec![0u8; 16];
+        STREAMS.lock().unwrap().push((shadow, buffer));
+        // The reader the title passes still holds the shadow pointer while
+        // its original destructor runs; cleanup happens only afterwards.
+        release_shadow_stream(stream);
+        assert!(
+            !STREAMS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(s, _)| s.as_ptr() as u64 == stream)
+        );
+        release_shadow_stream(stream);
+        assert!(STREAMS.lock().unwrap().is_empty());
     }
 }
