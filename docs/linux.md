@@ -94,16 +94,21 @@ Once configured, you can start the game simply with:
 
 ## GPU & Driver Notes
 
+Choose the upscaler and its mode in F10 or `settings.ini`. With no saved choice,
+larp selects DLSS or FSR when available and uses Performance mode instead of the
+launcher's former Balanced default. Setting `LARP_UPSCALER` or `LARP_UPSCALER_SCALE`
+explicitly overrides the corresponding setting and locks its F10 row.
+
 ### NVIDIA
 
 - Enables `PROTON_FORCE_NVAPI=1`, `VKD3D_FILTER_DEVICE_NAME=NVIDIA`, `DXVK_FILTER_DEVICE_NAME=NVIDIA`, and persistent NVIDIA GL/Vulkan shader caches outside the repo.
-- Enables `LARP_UPSCALER=dlss`, `LARP_UPSCALER_SCALE=balanced`, and `LARP_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `LARP_FRAME_GENERATION=2x` (`LARP_FRAME_GENERATOR=dlss`) when `nvngx_dlssg.dll` is linked.
+- Sets `LARP_DLSS_PATH` and enables `LARP_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `LARP_FRAME_GENERATION=2x` (`LARP_FRAME_GENERATOR=dlss`) when `nvngx_dlssg.dll` is linked.
 - `VKD3D_CONFIG=pipeline_library_app_cache` keeps compiled pipelines in `larp`'s own disk cache instead of duplicating them in `vkd3d-proton.cache`.
 
 ### AMD
 
 - Defaults `AMD_VULKAN_ICD=RADV`.
-- If you supply `amd_fidelityfx_loader_dx12.dll` and point `LARP_FSR_PATH` at its folder (as a `Z:\...` Windows path), `linux/run.sh` enables FSR upscaling automatically.
+- Put the FSR libraries in `fsr/` beside `larp.exe`, or point `LARP_FSR_PATH` at their folder (as a `Z:\...` Windows path), so larp can find FSR.
 
 ---
 

@@ -35,6 +35,7 @@
         bash -n "$DEVENV_ROOT"/linux/*.sh
         shellcheck -s bash "$DEVENV_ROOT"/linux/*.sh "$DEVENV_ROOT"/linux/tests/*.sh
         "$DEVENV_ROOT/linux/tests/reexec-in-nix.sh"
+        bash "$DEVENV_ROOT/linux/tests/upscaler-env.sh"
         "$DEVENV_ROOT/linux/setup.sh" --check
       '';
     };
