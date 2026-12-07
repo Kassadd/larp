@@ -146,6 +146,7 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    title_language: Option<&'static str>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -356,6 +357,22 @@ fn post_close_step(
     (false, expired_while_held)
 }
 
+/// Whether the menu's language option is left at `auto` / `default` (not
+/// fixed by `--lang` or `LARP_LANGUAGE`, nor explicitly chosen in `settings.ini` / F10).
+fn language_uses_title(s: &State) -> bool {
+    s.applied
+        && std::env::var_os(larp_core::i18n::LANGUAGE).is_none_or(|v| v.is_empty())
+        && !larp_core::i18n::has_explicit_language()
+        && !s
+            .opts
+            .iter()
+            .any(|o| o.def.target == Target::Language && (o.env.is_some() || o.wanted.is_some()))
+}
+
+fn resolve_title_language(s: &State, query: impl FnOnce() -> Option<&'static str>) -> Option<&'static str> {
+    language_uses_title(s).then(query).flatten()
+}
+
 /// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
 /// (OR of digital button bitmasks across connected pads, excluding analog
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
@@ -372,7 +389,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     // The settings import's file dialog ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
     if let Some(result) = share::take_picked() {
-        let note = share::finish_pick(s, result);
+        let note = larp_core::i18n::with_language(s.menu.title_language, || share::finish_pick(s, result));
         s.menu.note = Some(note);
         s.menu.held = held;
         s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
@@ -494,6 +511,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             close(s);
         } else {
+            s.menu.title_language = resolve_title_language(s, super::language::title_language);
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
@@ -528,7 +546,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         _ => {}
     }
     if act != 0 {
-        act_on(s, act);
+        larp_core::i18n::with_language(s.menu.title_language, || act_on(s, act));
         if s.menu.open {
             show(s);
         }
@@ -538,6 +556,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.title_language = None;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
     s.menu.edit = None;
@@ -907,11 +926,14 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
+    if def.target == Target::Language {
+        s.menu.title_language = resolve_title_language(s, super::language::title_language);
+    }
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+         s.opts[o].text(to)
     );
 }
 
@@ -1232,10 +1254,11 @@ fn show_controls(s: &State) {
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &State) {
-    if !classic(s) && super::look::show(s) {
-        return;
-    }
-    show_classic(s);
+    larp_core::i18n::with_language(s.menu.title_language, || {
+        if classic(s) || !super::look::show(s) {
+            show_classic(s);
+        }
+    });
 }
 
 /// The classic panel for the menu as it stands.
@@ -1540,5 +1563,66 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    #[test]
+    fn title_language_yields_to_saved_or_live_menu_language_choice() {
+        let lang_def = super::super::SETTINGS
+            .iter()
+            .find(|def| def.target == Target::Language)
+            .expect("language setting definition");
+        let mut s = super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![super::super::Opt {
+                def: lang_def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: true,
+        };
+
+        // At default (`wanted: None`, `env: None`) after the first apply, the title's language is used.
+        assert_eq!(resolve_title_language(&s, || Some("es")), Some("es"));
+
+        // Before the title's settings have been applied once, do not query the title native.
+        s.applied = false;
+        assert_eq!(resolve_title_language(&s, || Some("es")), None);
+        s.applied = true;
+
+        // If the user saved or selected an explicit language in F10 / settings.ini, do not override it.
+        s.menu.title_language = Some("es");
+        let en_idx = lang_def.choices.iter().position(|c| c.text == "en").unwrap();
+        larp_core::i18n::with_language(s.menu.title_language, || {
+            change(&mut s, 0, Some(en_idx));
+            assert_eq!(s.menu.title_language, None);
+            // Nested draw (`show`) clears the outer scope so the newly selected language shows immediately.
+            larp_core::i18n::with_language(s.menu.title_language, || {
+                assert_eq!(larp_core::i18n::language(), "en");
+            });
+        });
+        assert_eq!(resolve_title_language(&s, || Some("es")), None);
+
+        // Resetting the row back to `default` (`None`) allows the title language to apply again.
+        change(&mut s, 0, None);
+        assert_eq!(resolve_title_language(&s, || Some("fr")), Some("fr"));
+
+        // An environment override on the option also blocks the title language.
+        s.opts[0].env = Some(("de".to_owned(), 1.0));
+        assert_eq!(resolve_title_language(&s, || Some("fr")), None);
+        s.opts[0].env = None;
+
+        // A command-line `--lang` override also blocks the title language.
+        larp_core::i18n::initialize(Some("en"));
+        assert_eq!(resolve_title_language(&s, || Some("fr")), None);
+        larp_core::i18n::initialize(Some("auto"));
+        assert_eq!(resolve_title_language(&s, || Some("fr")), Some("fr"));
+        larp_core::i18n::initialize(None);
     }
 }

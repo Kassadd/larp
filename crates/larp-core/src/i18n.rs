@@ -1,8 +1,9 @@
 //! In-process display language. Protocol text and saved option values are kept in English.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const LANGUAGE: &str = "LARP_LANGUAGE";
 
@@ -24,6 +25,33 @@ include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
 const UNSET: usize = usize::MAX;
 static SELECTED: AtomicUsize = AtomicUsize::new(UNSET);
+static EXPLICIT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static SCOPED: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Uses a catalog for one UI operation on the current thread (`None` clears
+/// any outer thread-local override back to the configured language). The
+/// configured language remains available to other threads and is restored on
+/// return.
+pub fn with_language<T>(tag: Option<&str>, operation: impl FnOnce() -> T) -> T {
+    let next = match tag {
+        Some(tag) => match find_index(tag) {
+            Some(index) => Some(index),
+            None => return operation(),
+        },
+        None => None,
+    };
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPED.set(self.0);
+        }
+    }
+    let _restore = Restore(SCOPED.replace(next));
+    operation()
+}
 
 fn find_index(tag: &str) -> Option<usize> {
     let tag = tag.trim().split(['.', '@']).next().unwrap_or_default();
@@ -72,10 +100,19 @@ fn select_index<T: AsRef<str>>(
 
 pub fn initialize(explicit: Option<&str>) {
     let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
+    EXPLICIT.store(
+        specified.is_some_and(|tag| !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system")),
+        Ordering::Release,
+    );
     let env = specified.is_none().then(|| std::env::var(LANGUAGE).ok()).flatten();
     let system = std::iter::once_with(system_languages).flatten();
     let idx = select_index(specified, env.as_deref(), system);
     SELECTED.store(idx, Ordering::Release);
+}
+
+/// Whether `--lang` explicitly fixed a display language at startup.
+pub fn has_explicit_language() -> bool {
+    EXPLICIT.load(Ordering::Acquire)
 }
 
 /// Switches the active language at runtime (for example from the F10 settings menu).
@@ -125,7 +162,7 @@ fn system_languages() -> Vec<String> {
 }
 
 fn current_catalog() -> &'static Catalog {
-    let idx = SELECTED.load(Ordering::Acquire);
+    let idx = SCOPED.get().unwrap_or_else(|| SELECTED.load(Ordering::Acquire));
     if idx < CATALOGS.len() {
         &CATALOGS[idx]
     } else {
@@ -205,6 +242,20 @@ pub fn display_width(text: &str) -> usize {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn scoped_language_only_affects_the_current_operation() {
+        let configured = language();
+        with_language(Some("es"), || {
+            assert_eq!(language(), "es");
+            with_language(Some("fr"), || assert_eq!(language(), "fr"));
+            assert_eq!(language(), "es");
+            with_language(Some("unsupported"), || assert_eq!(language(), "es"));
+            with_language(None, || assert_eq!(language(), configured));
+            assert_eq!(language(), "es");
+        });
+        assert_eq!(language(), configured);
+    }
 
     #[test]
     fn tags_normalise_separators_encodings_aliases_and_subtags() {

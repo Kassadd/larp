@@ -169,7 +169,7 @@ pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8;
 /// What a place shows: a panel of text, or a picture painted by its owner.
 #[derive(Clone)]
 enum Content {
-    Panel(Panel),
+    Panel(Panel, &'static str),
     Painted(Painter),
 }
 
@@ -182,7 +182,7 @@ static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 fn put(place: Place, panel: Panel) {
-    put_content(place, Content::Panel(panel));
+    put_content(place, Content::Panel(panel, larp_core::i18n::language()));
 }
 
 fn put_content(place: Place, panel: Content) {
@@ -623,8 +623,8 @@ fn picture(
         (*number, panel.clone())
     };
     match panel {
-        Content::Panel(panel) => {
-            let (picture, inset) = draw(&panel)?;
+        Content::Panel(panel, language) => {
+            let (picture, inset) = larp_core::i18n::with_language(Some(language), || draw(&panel))?;
             Some((number, picture, inset))
         }
         Content::Painted(paint) => {

@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+pub mod language;
 mod look;
 mod menu;
 mod share;
