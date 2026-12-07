@@ -37,6 +37,7 @@ pub type Receiver = fn(u32) -> bool;
 
 /// The title's enter function, set once by [`install`].
 static ORIGINAL: OnceLock<usize> = OnceLock::new();
+static INSTALLING: Mutex<()> = Mutex::new(());
 static RECEIVERS: Mutex<Vec<Receiver>> = Mutex::new(Vec::new());
 
 fn receivers() -> MutexGuard<'static, Vec<Receiver>> {
@@ -60,11 +61,18 @@ fn handled(hash: u32) -> bool {
 
 /// Puts the shared hook in the slot, once, after checking the build.
 ///
+/// Nothing is kept unless the slot accepts the write: a failed install
+/// leaves the dispatcher able to try again rather than poisoning [`ORIGINAL`].
+///
 /// # Safety
 ///
 /// The image must be the mapped, relocated Series 1.0.2.1 build. No title
 /// thread may use the dispatch slot until this returns.
 pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
+    let _installing = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+    if ORIGINAL.get().is_some() {
+        return Err("script event dispatcher already installed");
+    }
     let entry = image
         .code_address(ENTER_RVA)
         .map_err(|_| "invalid script event entry")?;
@@ -78,12 +86,11 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
     {
         return Err("unexpected script event dispatcher");
     }
-    ORIGINAL
-        .set(entry)
-        .map_err(|_| "script event dispatcher already installed")?;
     // SAFETY: the slot is checked and the title is not running.
     unsafe { image.write_pointer(EVENT_SLOT, entered as *const () as usize) }
-        .map_err(|_| "failed to install script event dispatcher")
+        .map_err(|_| "failed to install script event dispatcher")?;
+    ORIGINAL.get_or_init(|| entry);
+    Ok(())
 }
 
 unsafe extern "system" fn entered(state: *mut u8) {

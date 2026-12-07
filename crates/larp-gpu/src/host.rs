@@ -16831,6 +16831,17 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        // The retail title presents its Scaleform UI as a separate 4K RGBA plane.
+        // Keep its size in output selection so opening settings never resizes the swap chain.
+        let over = if crate::overlay::hide_title_interface()
+            && matches!(over.as_slice(), [(_, DXGI_FORMAT_R8G8B8A8_UNORM, 3840, 2160)])
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!(frame, "settings: hiding the title's separate UI plane"));
+            &[][..]
+        } else {
+            over.as_slice()
+        };
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
@@ -16959,7 +16970,7 @@ impl Host {
             crate::cardzones::layer(list, false, "layer: the present's copy");
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
-            for plane in &over {
+            for plane in over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
@@ -16982,7 +16993,7 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
-                for plane in &over {
+                for plane in over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }

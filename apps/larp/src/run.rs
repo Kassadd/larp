@@ -181,12 +181,12 @@ pub fn run(
         // The one script-event hook, before any module registers a receiver:
         // the pause menu's entry and Exit Game (#613) share it.
         // SAFETY: the recognized title image is mapped and has not started yet.
-        if let Err(why) = unsafe { larp_hle::scriptevents::install(&image) } {
-            tracing::warn!(why, "script events: shared dispatcher skipped");
-        }
-        // SAFETY: the recognized title image is mapped and has not started yet.
-        if let Err(why) = unsafe { larp_hle::settings::pause::install(&image) } {
-            tracing::warn!(why, "pause menu: script event receiver skipped");
+        let events = unsafe { larp_hle::scriptevents::install(&image) };
+        if let Err(why) = install_pause_after_dispatcher(events, || {
+            // SAFETY: the recognized title image is mapped and has not started yet.
+            unsafe { larp_hle::settings::pause::install(&image) }
+        }) {
+            tracing::warn!(why, "pause menu: installation skipped");
         }
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
@@ -362,6 +362,23 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
             false
         }
     }
+}
+
+fn install_pause_after_dispatcher(
+    dispatcher: Result<(), &'static str>,
+    install_pause: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    dispatcher.and_then(|()| install_pause())
+}
+
+#[cfg(test)]
+#[test]
+fn pause_hooks_are_not_installed_without_the_dispatcher() {
+    assert_eq!(
+        install_pause_after_dispatcher(Err("slot write failed"), || panic!("pause hooks ran")),
+        Err("slot write failed"),
+    );
+    assert_eq!(install_pause_after_dispatcher(Ok(()), || Ok(())), Ok(()));
 }
 
 #[cfg(test)]
