@@ -6,7 +6,8 @@
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
-//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). `LARP_MODS_DIR` adds a
+//!   directory before these; set `LARP_NO_MODS=1` to disable all mod directories.
 //!   The `.asi` files beside `ViceHook.dll` are left to ViceHook, which loads them itself,
 //!   once it has loaded; if it fails to load, larp loads them as without it.
 //! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -362,12 +363,10 @@ fn load_folders(
     }
 }
 
-/// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
-/// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]).
+/// Loads `.dll` and `.asi` mods from the configured directory and standard mod folders.
 pub fn load_mods() {
-    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
-        return;
-    }
+    let disabled = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
+    let configured = std::env::var_os("LARP_MODS_DIR").filter(|value| !value.is_empty()).map(PathBuf::from);
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
@@ -381,18 +380,7 @@ pub fn load_mods() {
         dirs.push(local.join("larp").join("mods"));
     }
 
-    let folders: Vec<Vec<PathBuf>> = dirs
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
-                .collect()
-        })
-        .collect();
-
+    let folders = mod_folders(disabled, configured.as_deref(), &dirs);
     load_folders(folders, load_library, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
@@ -416,6 +404,39 @@ pub fn load_mods() {
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
         }
     });
+}
+
+fn mod_folders(disabled: bool, configured: Option<&Path>, dirs: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+    if disabled {
+        return Vec::new();
+    }
+    let configured = configured.filter(|path| {
+        if !path.is_absolute() {
+            tracing::warn!(path = %path.display(), "LARP_MODS_DIR must be an absolute path; ignored");
+        }
+        path.is_absolute()
+    });
+    configured
+        .into_iter()
+        .map(|p| (p, true))
+        .chain(dirs.iter().map(|p| (p.as_path(), false)))
+        .filter_map(|(dir, explicit)| match std::fs::read_dir(dir) {
+            Ok(entries) => Some(entries),
+            Err(error) => {
+                if explicit {
+                    tracing::warn!(path = %dir.display(), %error, "LARP_MODS_DIR could not be read; ignored");
+                }
+                None
+            }
+        })
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .collect()
+        })
+        .collect()
 }
 
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
@@ -544,6 +565,48 @@ mod load_folders_tests {
 
     fn paths(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn configured_directory_precedes_defaults_and_falls_back() {
+        let root = std::env::temp_dir().join(format!("larp-mods-test-{}", std::process::id()));
+        let first = root.join("shared mods");
+        let second = root.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        for path in [first.join("Mod.DLL"), first.join("ignored.txt"), second.join("mod.dll"), second.join("other.asi")] {
+            std::fs::write(path, []).unwrap();
+        }
+        let defaults = std::slice::from_ref(&second);
+        assert!(mod_folders(true, Some(&first), defaults).is_empty());
+        let (selected, _) = run(mod_folders(false, Some(&first), defaults), &[]);
+        let missing = root.join("missing");
+        let fallback = [None, Some(Path::new("relative/mods")), Some(missing.as_path())]
+            .map(|configured| run(mod_folders(false, configured, defaults), &[]).0);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(selected, vec![first.join("Mod.DLL"), second.join("other.asi")]);
+        for found in fallback {
+            assert_eq!(found, vec![second.join("mod.dll"), second.join("other.asi")]);
+        }
+    }
+
+    #[test]
+    fn configured_folder_respects_vicehook_loading_and_priority() {
+        let root = std::env::temp_dir().join(format!("larp-mods-host-test-{}", std::process::id()));
+        let shared = root.join("shared mods");
+        let default = root.join("default");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&default).unwrap();
+        for path in [shared.join("ViceHook.dll"), shared.join("Plugin.asi"), default.join("vicehook.dll"), default.join("Other.asi")] {
+            std::fs::write(path, []).unwrap();
+        }
+        let folders = mod_folders(false, Some(&shared), std::slice::from_ref(&default));
+        let (asked, events) = run(folders.clone(), &[]);
+        assert_eq!(asked, vec![shared.join("ViceHook.dll"), default.join("Other.asi")]);
+        assert_eq!(events[1], ModEvent::LeftToHost { asi: shared.join("Plugin.asi"), host: shared.join("ViceHook.dll") });
+        let (asked, _) = run(folders, &["ViceHook.dll"]);
+        assert_eq!(asked, vec![shared.join("ViceHook.dll"), shared.join("Plugin.asi"), default.join("Other.asi")]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
