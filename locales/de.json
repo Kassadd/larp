@@ -22,6 +22,7 @@
         "mods.not_loaded": "Nicht geladen",
         "mods.removed": "Nicht mehr gefunden. Wird beim Neustart nicht geladen.",
         "mods.search_folders": "Suchordner (in Reihenfolge)",
+        "mods.unavailable": "nicht verfügbar",
         "mods.toggle": "Umschalten",
         "mods.read_error": "Mod-Auswahl konnte nicht gelesen werden",
         "mods.save_error": "Mod-Auswahl konnte nicht gespeichert werden",

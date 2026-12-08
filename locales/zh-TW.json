@@ -21,6 +21,7 @@
         "mods.not_loaded": "未載入",
         "mods.removed": "已找不到此模組。重新啟動後不會載入。",
         "mods.search_folders": "搜尋資料夾（依順序）",
+        "mods.unavailable": "無法存取",
         "mods.toggle": "切換",
         "mods.read_error": "無法讀取模組選擇",
         "mods.save_error": "無法儲存模組選擇",

@@ -247,7 +247,7 @@ struct Row {
 
 struct Picture {
     rows: Vec<Row>,
-    folders: Vec<String>,
+    folders: Vec<(String, bool)>,
     cursor: usize,
     tag: &'static str,
     note: Option<String>,
@@ -360,10 +360,16 @@ fn paint(p: &Picture, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if !p.folders.is_empty() {
         c.text(left, y(line), text("mods.search_folders"), body, PINK);
         line += 39.0;
-        for path in &p.folders {
+        for (path, readable) in &p.folders {
             if line > 960.0 { break; }
-            let path = c.fitted_path(path, body, room);
-            c.text(left, y(line), &path, body, WHITE);
+            let label = if *readable { "" } else { text("mods.unavailable") };
+            let width = c.width(label, small);
+            let path_room = if label.is_empty() { room } else { room - width - 16.0 * scale };
+            let path = c.fitted_path(path, body, path_room);
+            c.text(left, y(line), &path, body, if *readable { WHITE } else { DIM });
+            if !label.is_empty() {
+                c.text(left + room - width, y(line), label, small, DIM);
+            }
             line += 36.0;
         }
     }
@@ -392,7 +398,7 @@ mod tests {
     fn paints_an_unavailable_mod_and_keeps_the_background_opaque() {
         let p = Picture {
             rows: vec![Row { name: "absent.dll".into(), path: "/long/example/path/absent.dll".into(), status: "mods.loaded", enabled: true, available: false, managed: false }],
-            folders: vec!["/long/example/path".into()],
+            folders: vec![("/long/example/path".into(), false)],
             cursor: 0, tag: "es", note: None, can_toggle: true, pad: false,
         };
         let (w, h, pixels) = paint(&p, 1280, 720).unwrap();

@@ -19,6 +19,7 @@
         "mods.not_loaded": "Not loaded",
         "mods.removed": "No longer found. It will not load on restart.",
         "mods.search_folders": "Search folders (in order)",
+        "mods.unavailable": "unavailable",
         "mods.toggle": "Toggle",
         "mods.read_error": "Cannot read mod selection",
         "mods.save_error": "Cannot save mod selection",

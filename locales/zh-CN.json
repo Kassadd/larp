@@ -22,6 +22,7 @@
         "mods.not_loaded": "未加载",
         "mods.removed": "已找不到该模组。重启后不会加载。",
         "mods.search_folders": "搜索文件夹（按顺序）",
+        "mods.unavailable": "不可用",
         "mods.toggle": "切换",
         "mods.read_error": "无法读取模组选择",
         "mods.save_error": "无法保存模组选择",

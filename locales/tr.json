@@ -19,6 +19,7 @@
         "mods.not_loaded": "Yüklenmedi",
         "mods.removed": "Artık bulunamadı. Yeniden başlatıldığında yüklenmeyecek.",
         "mods.search_folders": "Arama klasörleri (sırayla)",
+        "mods.unavailable": "erişilemiyor",
         "mods.toggle": "Değiştir",
         "mods.read_error": "Mod seçimi okunamadı",
         "mods.save_error": "Mod seçimi kaydedilemedi",

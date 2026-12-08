@@ -19,6 +19,7 @@
         "mods.not_loaded": "Non caricata",
         "mods.removed": "Non più trovata. Non verrà caricata al riavvio.",
         "mods.search_folders": "Cartelle di ricerca (in ordine)",
+        "mods.unavailable": "non disponibile",
         "mods.toggle": "Cambia",
         "mods.read_error": "Impossibile leggere la selezione delle mod",
         "mods.save_error": "Impossibile salvare la selezione delle mod",

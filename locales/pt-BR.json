@@ -18,6 +18,7 @@
         "mods.not_loaded": "Não carregado",
         "mods.removed": "Não foi mais encontrado. Não será carregado ao reiniciar.",
         "mods.search_folders": "Pastas de busca (em ordem)",
+        "mods.unavailable": "indisponível",
         "mods.toggle": "Alternar",
         "mods.read_error": "Não foi possível ler a seleção de mods",
         "mods.save_error": "Não foi possível salvar a seleção de mods",

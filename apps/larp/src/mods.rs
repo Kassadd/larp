@@ -365,7 +365,7 @@ fn load_folders(
 
 type ModGroups = Vec<Vec<(PathBuf, Option<PathBuf>)>>;
 
-fn discover_mod_folders() -> (Vec<Vec<PathBuf>>, Vec<PathBuf>) {
+fn discover_mod_folders() -> (Vec<Vec<PathBuf>>, Vec<(PathBuf, bool)>) {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
@@ -444,13 +444,15 @@ fn selected_folders(groups: ModGroups, enabled: &dyn Fn(&Path) -> bool) -> Vec<V
     }).collect()).collect()
 }
 
-fn scan_mod_folders(dirs: &[PathBuf]) -> (Vec<Vec<PathBuf>>, Vec<PathBuf>) {
-    dirs.iter().filter_map(|dir| {
-        let entries = std::fs::read_dir(dir).ok()?;
-        let mods = entries.flatten().map(|e| e.path())
-            .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi"))).collect();
-        Some((mods, dir.clone()))
-    }).unzip()
+fn scan_mod_folders(dirs: &[PathBuf]) -> (Vec<Vec<PathBuf>>, Vec<(PathBuf, bool)>) {
+    let mut searched = Vec::new();
+    let folders = dirs.iter().filter_map(|dir| {
+        let entries = std::fs::read_dir(dir);
+        searched.push((dir.clone(), entries.is_ok()));
+        Some(entries.ok()?.flatten().map(|e| e.path())
+            .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi"))).collect())
+    }).collect();
+    (folders, searched)
 }
 
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
@@ -591,10 +593,13 @@ mod load_folders_tests {
         for path in [first.join("Mod.DLL"), first.join("ignored.txt"), second.join("mod.dll"), second.join("other.asi")] {
             std::fs::write(path, []).unwrap();
         }
-        let (folders, searched) = scan_mod_folders(&[first.clone(), root.join("missing"), second.clone()]);
+        let missing = root.join("missing");
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let (folders, searched) = scan_mod_folders(&[first.clone(), missing.clone(), second.clone(), empty.clone()]);
         let selected = run(selected_folders(mod_groups(folders), &|_| true), &[]).0;
         std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(searched, vec![first.clone(), second.clone()]);
+        assert_eq!(searched, vec![(first.clone(), true), (missing, false), (second.clone(), true), (empty, true)]);
         assert_eq!(selected, vec![first.join("Mod.DLL"), second.join("other.asi")]);
     }
 

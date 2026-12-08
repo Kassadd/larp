@@ -22,6 +22,7 @@
         "mods.not_loaded": "Non chargé",
         "mods.removed": "Introuvable. Il ne sera pas chargé au redémarrage.",
         "mods.search_folders": "Dossiers de recherche (dans l’ordre)",
+        "mods.unavailable": "indisponible",
         "mods.toggle": "Basculer",
         "mods.read_error": "Impossible de lire la sélection des mods",
         "mods.save_error": "Impossible d’enregistrer la sélection des mods",

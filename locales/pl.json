@@ -18,6 +18,7 @@
         "mods.not_loaded": "Nie załadowano",
         "mods.removed": "Nie znaleziono pliku. Nie zostanie załadowany po ponownym uruchomieniu.",
         "mods.search_folders": "Foldery wyszukiwania (w kolejności)",
+        "mods.unavailable": "niedostępny",
         "mods.toggle": "Przełącz",
         "mods.read_error": "Nie można odczytać wyboru modów",
         "mods.save_error": "Nie można zapisać wyboru modów",

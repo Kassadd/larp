@@ -58,7 +58,7 @@ impl Screen {
     }
 }
 
-pub type Discovery = (Vec<(PathBuf, bool)>, Vec<PathBuf>);
+pub type Discovery = (Vec<(PathBuf, bool)>, Vec<(PathBuf, bool)>);
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Entry {
@@ -72,7 +72,7 @@ pub(super) struct Entry {
 #[derive(Default)]
 pub(super) struct Catalog {
     pub entries: Vec<Entry>,
-    pub searched: Vec<String>,
+    pub searched: Vec<(String, bool)>,
     pub blocked: bool,
     pub error: Option<String>,
     file: Option<PathBuf>,
@@ -104,7 +104,7 @@ impl Catalog {
         entries.extend(self.entries.iter().filter(|entry| !available.contains(&entry.path)).map(|entry| {
             Entry { available: false, ..entry.clone() }
         }));
-        let searched = searched.iter().map(|path| shown_path(path)).collect();
+        let searched = searched.iter().map(|(path, readable)| (shown_path(path), *readable)).collect();
         if self.entries == entries && self.searched == searched { return false; }
         *cursor = self.entries.get(*cursor)
             .and_then(|selected| entries.iter().position(|entry| entry.path == selected.path))
