@@ -277,8 +277,7 @@ fn warn_ampere_external_unlocker_dlss() {
 }
 
 /// Loads `.dll` and `.asi` mods from the configured directory and the standard mod folders.
-pub fn load_mods() {
-    let disabled = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
+fn discover_mods() -> larp_hle::settings::mod_list::Discovery {
     let configured = std::env::var_os("LARP_MODS_DIR").filter(|value| !value.is_empty()).map(PathBuf::from);
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -293,8 +292,12 @@ pub fn load_mods() {
         dirs.push(local.join("larp").join("mods"));
     }
 
-    let (files, searched) = mod_files(false, configured.as_deref(), &dirs);
-    larp_hle::settings::mod_list::start(files, searched, disabled, |dll| {
+    mod_files(false, configured.as_deref(), &dirs)
+}
+
+pub fn load_mods() {
+    let disabled = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
+    larp_hle::settings::mod_list::start(discover_mods, disabled, |dll| {
         let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match load_library(dll) {
             Ok(()) => {

@@ -1,9 +1,12 @@
-//! Startup mod catalog and the saved decisions for the next run.
+//! Mod discovery, startup load results and the saved decisions for the next run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub type Discovery = (Vec<PathBuf>, Vec<(PathBuf, bool, bool)>);
+
+#[derive(PartialEq, Eq)]
 pub(super) struct Entry {
     pub path: PathBuf,
     pub shown_path: String,
@@ -19,10 +22,13 @@ pub(super) struct Catalog {
     pub error: Option<String>,
     file: Option<PathBuf>,
     disabled: BTreeSet<String>,
+    discover: Option<fn() -> Discovery>,
+    startup: BTreeMap<PathBuf, (&'static str, bool)>,
 }
 
 pub(super) static CATALOG: Mutex<Catalog> = Mutex::new(Catalog {
     entries: Vec::new(), searched: Vec::new(), blocked: false, error: None, file: None, disabled: BTreeSet::new(),
+    discover: None, startup: BTreeMap::new(),
 });
 
 fn key(path: &Path) -> String {
@@ -34,6 +40,21 @@ fn parse(text: &str) -> BTreeSet<String> {
 }
 
 impl Catalog {
+    fn update(&mut self, (files, searched): Discovery, cursor: &mut usize) -> bool {
+        let entries: Vec<Entry> = files.into_iter().map(|path| {
+            let (status, started_enabled) = self.startup.get(&path).copied().unwrap_or(("mods.not_loaded", false));
+            Entry { shown_path: shown_path(&path), path, status, started_enabled }
+        }).collect();
+        let searched = searched.into_iter().map(|(path, explicit, readable)| (shown_path(&path), explicit, readable)).collect();
+        if self.entries == entries && self.searched == searched { return false; }
+        *cursor = self.entries.get(*cursor)
+            .and_then(|selected| entries.iter().position(|entry| entry.path == selected.path))
+            .unwrap_or_else(|| (*cursor).min(entries.len().saturating_sub(1)));
+        self.entries = entries;
+        self.searched = searched;
+        true
+    }
+
     pub fn enabled(&self, path: &Path) -> bool {
         !self.disabled.contains(&key(path))
     }
@@ -93,9 +114,17 @@ fn shown_path(path: &Path) -> String {
     path.display().to_string()
 }
 
-pub fn start(files: Vec<PathBuf>, searched: Vec<(PathBuf, bool, bool)>, blocked: bool, mut load: impl FnMut(&Path) -> bool) {
-    let searched = searched.into_iter().map(|(path, explicit, readable)| (shown_path(&path), explicit, readable)).collect();
-    let mut catalog = Catalog { blocked, searched, ..Catalog::default() };
+pub(super) fn refresh(cursor: &mut usize) -> bool {
+    let discover = CATALOG.lock().unwrap_or_else(|e| e.into_inner()).discover;
+    let Some(discover) = discover else { return false };
+    let found = discover();
+    CATALOG.lock().unwrap_or_else(|e| e.into_inner()).update(found, cursor)
+}
+
+// Only startup gets the DLL loader. Refresh stores and calls discovery alone.
+pub fn start(discover: fn() -> Discovery, blocked: bool, mut load: impl FnMut(&Path) -> bool) {
+    let found = discover();
+    let mut catalog = Catalog { blocked, discover: Some(discover), ..Catalog::default() };
     match larp_core::Config::load().and_then(|cfg| {
         let file = cfg.data_dir.join("disabled-mods.txt");
         larp_core::policy::ensure_outside_repo(&file)?;
@@ -115,26 +144,47 @@ pub fn start(files: Vec<PathBuf>, searched: Vec<(PathBuf, bool, bool)>, blocked:
             catalog.error = Some(error.to_string());
         }
     }
-    for path in files {
-        let started_enabled = catalog.enabled(&path);
+    for path in &found.0 {
+        let started_enabled = catalog.enabled(path);
         let status = if blocked || catalog.error.is_some() {
             "mods.not_loaded"
         } else if !started_enabled {
             tracing::info!(path = %path.display(), "mod disabled by saved selection");
             "mods.disabled"
-        } else if load(&path) {
+        } else if load(path) {
             "mods.loaded"
         } else {
             "mods.load_failed"
         };
-        catalog.entries.push(Entry { shown_path: shown_path(&path), path, status, started_enabled });
+        catalog.startup.insert(path.clone(), (status, started_enabled));
     }
+    catalog.update(found, &mut 0);
     *CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = catalog;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_tracks_new_and_missing_paths_without_reusing_load_status_by_name() {
+        let original = PathBuf::from("default/old.dll");
+        let new = PathBuf::from("shared/old.dll");
+        let kept = PathBuf::from("default/kept.asi");
+        let mut catalog = Catalog::default();
+        catalog.startup.insert(original.clone(), ("mods.loaded", true));
+        catalog.startup.insert(kept.clone(), ("mods.loaded", true));
+        let mut cursor = 0;
+        catalog.update((vec![original, kept.clone()], vec![]), &mut cursor);
+        cursor = 1;
+        assert!(catalog.update((vec![kept.clone(), new.clone()], vec![]), &mut cursor));
+        assert_eq!(cursor, 0);
+        assert_eq!(catalog.entries[0].path, kept);
+        assert_eq!(catalog.entries[0].status, "mods.loaded");
+        assert_eq!(catalog.entries[1].status, "mods.not_loaded");
+        assert!(!catalog.entries[1].started_enabled && catalog.enabled(&new));
+        assert!(!catalog.update((vec![kept, new], vec![]), &mut cursor));
+    }
 
     #[test]
     fn toggle_persists_and_can_be_undone() {

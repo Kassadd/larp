@@ -162,6 +162,7 @@ pub(super) struct Menu {
     pub(super) mods: bool,
     pub(super) mod_cursor: usize,
     pub(super) mods_language: &'static str,
+    mods_rescan_at: Option<Instant>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -514,6 +515,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.mods = mods_requested;
             s.menu.mod_cursor = 0;
             if mods_requested {
+                super::mod_list::refresh(&mut s.menu.mod_cursor);
+                s.menu.mods_rescan_at = Some(Instant::now() + Duration::from_secs(10));
                 s.menu.mods_language = super::language::title_language().unwrap_or("en");
                 tracing::info!(language = s.menu.mods_language, "Mods screen follows title language");
             }
@@ -554,9 +557,16 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     }
     if act != 0 {
         act_on(s, act);
-        if s.menu.open {
-            show(s);
-        }
+    }
+    let updated = if s.menu.mods && s.menu.mods_rescan_at.is_some_and(|at| now >= at) {
+        let changed = super::mod_list::refresh(&mut s.menu.mod_cursor);
+        s.menu.mods_rescan_at = Some(Instant::now() + Duration::from_secs(10));
+        changed
+    } else {
+        false
+    };
+    if s.menu.open && (act != 0 || updated) {
+        show(s);
     }
     true
 }
@@ -564,6 +574,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.mods = false;
+    s.menu.mods_rescan_at = None;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
     s.menu.edit = None;
