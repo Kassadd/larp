@@ -6,7 +6,8 @@
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
-//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). `LARP_MODS_DIR` adds a
+//!   directory before these; set `LARP_NO_MODS=1` to disable all mod directories.
 //! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
 //!   loaded here, first, by its full path, instead of while Windows starts the process (the
 //!   log and the run summary say which `winmm.dll` was loaded and from where).
@@ -275,11 +276,10 @@ fn warn_ampere_external_unlocker_dlss() {
     );
 }
 
-/// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\larp\mods`.
+/// Loads `.dll` and `.asi` mods from the configured directory and the standard mod folders.
 pub fn load_mods() {
-    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
-        return;
-    }
+    let disabled = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
+    let configured = std::env::var_os("LARP_MODS_DIR").filter(|value| !value.is_empty()).map(PathBuf::from);
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
@@ -293,12 +293,43 @@ pub fn load_mods() {
         dirs.push(local.join("larp").join("mods"));
     }
 
+    for dll in mod_files(disabled, configured.as_deref(), &dirs) {
+        let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match load_library(&dll) {
+            Ok(()) => {
+                tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
+                eprintln!("Mod {name} loaded ({}).", dll.display());
+            }
+            Err(code) => {
+                tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
+                eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+            }
+        }
+    }
+}
+
+fn mod_files(disabled: bool, configured: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    if disabled {
+        return Vec::new();
+    }
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut dlls: Vec<PathBuf> = Vec::new();
+    let configured = configured.filter(|path| {
+        if !path.is_absolute() {
+            tracing::warn!(path = %path.display(), "LARP_MODS_DIR must be an absolute path; ignored");
+        }
+        path.is_absolute()
+    });
 
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+    for (dir, explicit) in configured.into_iter().map(|p| (p, true)).chain(dirs.iter().map(|p| (p.as_path(), false))) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if explicit {
+                    tracing::warn!(path = %dir.display(), %error, "LARP_MODS_DIR could not be read; ignored");
+                }
+                continue;
+            }
         };
         let mut found: Vec<PathBuf> = entries
             .flatten()
@@ -320,22 +351,7 @@ pub fn load_mods() {
         }
     }
 
-    for dll in dlls {
-        let name = dll
-            .file_stem()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match load_library(&dll) {
-            Ok(()) => {
-                tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-                eprintln!("Mod {name} loaded ({}).", dll.display());
-            }
-            Err(code) => {
-                tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
-                eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
-            }
-        }
-    }
+    dlls
 }
 
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
@@ -427,6 +443,33 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+#[cfg(test)]
+mod mod_files_tests {
+    use super::*;
+
+    #[test]
+    fn first_directory_wins_and_only_dlls_and_asi_are_loaded() {
+        let root = std::env::temp_dir().join(format!("larp-mods-test-{}", std::process::id()));
+        let first = root.join("shared mods");
+        let second = root.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        for path in [first.join("Mod.DLL"), first.join("ignored.txt"), second.join("mod.dll"), second.join("other.asi")] {
+            std::fs::write(path, []).unwrap();
+        }
+        let defaults = std::slice::from_ref(&second);
+        assert!(mod_files(true, Some(&first), defaults).is_empty());
+        let selected = mod_files(false, Some(&first), defaults);
+        let fallback = [None, Some(Path::new("relative/mods")), Some(root.join("missing").as_path())]
+            .map(|configured| mod_files(false, configured, defaults));
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(selected, vec![first.join("Mod.DLL"), second.join("other.asi")]);
+        for found in fallback {
+            assert_eq!(found, vec![second.join("mod.dll"), second.join("other.asi")]);
+        }
+    }
+}
 
 #[cfg(test)]
 mod fg_choice_tests {
