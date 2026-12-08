@@ -3,15 +3,69 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+mod view;
+use super::menu::{CONFIRM, DOWN, UP};
+
+pub(super) struct Screen {
+    cursor: usize,
+    language: &'static str,
+    note: Option<String>,
+    rescan_at: Instant,
+}
+
+impl Screen {
+    pub fn open() -> Self {
+        let mut cursor = 0;
+        refresh(&mut cursor);
+        let language = super::language::title_language().unwrap_or("en");
+        tracing::info!(language, "Mods screen follows title language");
+        Self { cursor, language, note: None, rescan_at: Instant::now() + Duration::from_secs(10) }
+    }
+
+    pub(super) fn defer_rescan(&mut self) {
+        self.rescan_at = Instant::now() + Duration::from_secs(10);
+    }
+
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if now < self.rescan_at { return false; }
+        let changed = refresh(&mut self.cursor);
+        self.defer_rescan();
+        changed
+    }
+
+    pub fn act(&mut self, act: u32) {
+        let mut catalog = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+        let count = catalog.entries.len();
+        if count == 0 { return; }
+        if act & UP != 0 {
+            self.cursor = (self.cursor + count - 1) % count;
+        } else if act & DOWN != 0 {
+            self.cursor = (self.cursor + 1) % count;
+        } else if act & CONFIRM != 0 && !catalog.blocked && catalog.error.is_none()
+            && catalog.entries.get(self.cursor).is_some_and(|entry| entry.available)
+        {
+            self.note = catalog.toggle(self.cursor).err().map(|error| {
+                let text = larp_core::i18n::text_for(self.language, "mods.save_error");
+                format!("{text}: {error}")
+            });
+        }
+    }
+
+    pub fn show(&self, pad: bool) {
+        view::show(self, pad);
+    }
+}
 
 pub type Discovery = (Vec<PathBuf>, Vec<(PathBuf, bool, bool)>);
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Entry {
     pub path: PathBuf,
     pub shown_path: String,
     pub status: &'static str,
-    pub started_enabled: bool,
+    pub available: bool,
 }
 
 #[derive(Default)]
@@ -23,7 +77,7 @@ pub(super) struct Catalog {
     file: Option<PathBuf>,
     disabled: BTreeSet<String>,
     discover: Option<fn() -> Discovery>,
-    startup: BTreeMap<PathBuf, (&'static str, bool)>,
+    startup: BTreeMap<PathBuf, &'static str>,
 }
 
 pub(super) static CATALOG: Mutex<Catalog> = Mutex::new(Catalog {
@@ -41,10 +95,14 @@ fn parse(text: &str) -> BTreeSet<String> {
 
 impl Catalog {
     fn update(&mut self, (files, searched): Discovery, cursor: &mut usize) -> bool {
-        let entries: Vec<Entry> = files.into_iter().map(|path| {
-            let (status, started_enabled) = self.startup.get(&path).copied().unwrap_or(("mods.not_loaded", false));
-            Entry { shown_path: shown_path(&path), path, status, started_enabled }
+        let available: BTreeSet<_> = files.iter().collect();
+        let mut entries: Vec<Entry> = files.iter().map(|path| {
+            let status = self.startup.get(path).copied().unwrap_or("mods.not_loaded");
+            Entry { shown_path: shown_path(path), path: path.clone(), status, available: true }
         }).collect();
+        entries.extend(self.entries.iter().filter(|entry| !available.contains(&entry.path)).map(|entry| {
+            Entry { available: false, ..entry.clone() }
+        }));
         let searched = searched.into_iter().map(|(path, explicit, readable)| (shown_path(&path), explicit, readable)).collect();
         if self.entries == entries && self.searched == searched { return false; }
         *cursor = self.entries.get(*cursor)
@@ -60,7 +118,7 @@ impl Catalog {
     }
 
     pub fn toggle(&mut self, at: usize) -> std::io::Result<()> {
-        let Some(entry) = self.entries.get(at) else { return Ok(()) };
+        let Some(entry) = self.entries.get(at).filter(|entry| entry.available) else { return Ok(()) };
         let file = self.file.as_ref().ok_or_else(|| std::io::Error::other("no settings directory"))?;
         let name = key(&entry.path);
         let mut next = self.disabled.clone();
@@ -114,7 +172,7 @@ fn shown_path(path: &Path) -> String {
     path.display().to_string()
 }
 
-pub(super) fn refresh(cursor: &mut usize) -> bool {
+fn refresh(cursor: &mut usize) -> bool {
     let discover = CATALOG.lock().unwrap_or_else(|e| e.into_inner()).discover;
     let Some(discover) = discover else { return false };
     let found = discover();
@@ -145,10 +203,9 @@ pub fn start(discover: fn() -> Discovery, blocked: bool, mut load: impl FnMut(&P
         }
     }
     for path in &found.0 {
-        let started_enabled = catalog.enabled(path);
         let status = if blocked || catalog.error.is_some() {
             "mods.not_loaded"
-        } else if !started_enabled {
+        } else if !catalog.enabled(path) {
             tracing::info!(path = %path.display(), "mod disabled by saved selection");
             "mods.disabled"
         } else if load(path) {
@@ -156,7 +213,7 @@ pub fn start(discover: fn() -> Discovery, blocked: bool, mut load: impl FnMut(&P
         } else {
             "mods.load_failed"
         };
-        catalog.startup.insert(path.clone(), (status, started_enabled));
+        catalog.startup.insert(path.clone(), status);
     }
     catalog.update(found, &mut 0);
     *CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = catalog;
@@ -172,18 +229,28 @@ mod tests {
         let new = PathBuf::from("shared/old.dll");
         let kept = PathBuf::from("default/kept.asi");
         let mut catalog = Catalog::default();
-        catalog.startup.insert(original.clone(), ("mods.loaded", true));
-        catalog.startup.insert(kept.clone(), ("mods.loaded", true));
+        catalog.startup.insert(original.clone(), "mods.loaded");
+        catalog.startup.insert(kept.clone(), "mods.loaded");
         let mut cursor = 0;
-        catalog.update((vec![original, kept.clone()], vec![]), &mut cursor);
+        catalog.update((vec![original.clone(), kept.clone()], vec![]), &mut cursor);
         cursor = 1;
         assert!(catalog.update((vec![kept.clone(), new.clone()], vec![]), &mut cursor));
         assert_eq!(cursor, 0);
         assert_eq!(catalog.entries[0].path, kept);
         assert_eq!(catalog.entries[0].status, "mods.loaded");
         assert_eq!(catalog.entries[1].status, "mods.not_loaded");
-        assert!(!catalog.entries[1].started_enabled && catalog.enabled(&new));
-        assert!(!catalog.update((vec![kept, new], vec![]), &mut cursor));
+        assert!(catalog.enabled(&new));
+        assert_eq!(catalog.entries[2].path, original);
+        assert!(!catalog.entries[2].available);
+        assert_eq!(catalog.entries[2].status, "mods.loaded");
+        catalog.toggle(2).unwrap();
+        assert!(catalog.enabled(&original));
+        assert!(!catalog.update((vec![kept.clone(), new.clone()], vec![]), &mut cursor));
+        assert!(catalog.update((vec![original, kept], vec![]), &mut cursor));
+        assert!(catalog.entries[0].available);
+        assert_eq!(catalog.entries[0].status, "mods.loaded");
+        assert_eq!(catalog.entries[2].path, new);
+        assert!(!catalog.entries[2].available);
     }
 
     #[test]
@@ -193,12 +260,12 @@ mod tests {
         let path = PathBuf::from("Example.DLL");
         let mut catalog = Catalog {
             file: Some(file.clone()),
-            entries: vec![Entry { path: path.clone(), shown_path: shown_path(&path), status: "mods.loaded", started_enabled: true }],
+            entries: vec![Entry { path: path.clone(), shown_path: shown_path(&path), status: "mods.loaded", available: true }],
             ..Catalog::default()
         };
         catalog.toggle(0).unwrap();
         assert!(!catalog.enabled(&path));
-        assert!(catalog.entries[0].started_enabled);
+        assert_eq!(catalog.entries[0].status, "mods.loaded");
         assert_eq!(parse(&std::fs::read_to_string(&file).unwrap()), parse("example.dll\n"));
         catalog.toggle(0).unwrap();
         assert!(catalog.enabled(&path));

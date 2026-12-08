@@ -274,7 +274,7 @@ fn localized_label(stock: &[u8]) -> *const std::ffi::c_char {
 fn takes_event(event: u32) -> bool {
     if ACTIVE.load(Ordering::Acquire) && event == OPEN_LARP_MODS {
         tracing::info!("pause menu: opening LARP Mods");
-        super::menu::request_mods();
+        super::input::request_mods();
         return true;
     }
     if ACTIVE.load(Ordering::Acquire) && event == OPEN_LARP_SETTINGS {
