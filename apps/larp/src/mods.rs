@@ -6,7 +6,8 @@
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
-//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1`
+//!   to disable all mod directories.
 //!   The `.asi` files beside `ViceHook.dll` are left to ViceHook, which loads them itself,
 //!   once it has loaded; if it fails to load, larp loads them as without it.
 //! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -362,12 +363,9 @@ fn load_folders(
     }
 }
 
-/// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
-/// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]).
-pub fn load_mods() {
-    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
-        return;
-    }
+type ModGroups = Vec<Vec<(PathBuf, Option<PathBuf>)>>;
+
+fn discover_mod_folders() -> (Vec<Vec<PathBuf>>, Vec<PathBuf>) {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
@@ -381,41 +379,78 @@ pub fn load_mods() {
         dirs.push(local.join("larp").join("mods"));
     }
 
-    let folders: Vec<Vec<PathBuf>> = dirs
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
-                .collect()
-        })
-        .collect();
+    scan_mod_folders(&dirs)
+}
 
-    load_folders(folders, load_library, |event| match event {
-        ModEvent::Loaded(dll) => {
-            let name = file_stem(&dll);
-            tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-            eprintln!("Mod {name} loaded ({}).", dll.display());
-        }
-        ModEvent::Failed(dll, code) => {
-            let name = file_stem(&dll);
-            tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
-            eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
-        }
-        ModEvent::LeftToHost { asi, host } => {
-            let name = file_stem(&asi);
-            let host_file = host.file_name().unwrap_or_default().to_string_lossy();
-            tracing::info!(
-                mod_name = %name,
-                path = %asi.display(),
-                host = %host.display(),
-                "mod left to its plugin host"
-            );
-            eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
-        }
+// Resolve priority before applying choices so a disabled name cannot fall back to a duplicate.
+fn mod_groups(mut folders: Vec<Vec<PathBuf>>) -> ModGroups {
+    let mut seen = HashSet::new();
+    folders.iter_mut().map(|files| {
+        files.sort();
+        files.retain(|path| path.file_name().is_some_and(|name| seen.insert(name.to_string_lossy().to_ascii_lowercase())));
+        let host = files.iter().find(|path| path.file_name().is_some_and(|name| ASI_HOSTS.contains(&name.to_string_lossy().to_ascii_lowercase().as_str()))).cloned();
+        files.drain(..).map(|path| {
+            let owner = if has_ext(&path, "asi") { host.clone() } else { None };
+            (path, owner)
+        }).collect()
+    }).collect()
+}
+
+fn discover_mods() -> larp_hle::settings::mod_list::Discovery {
+    let (folders, searched) = discover_mod_folders();
+    (mod_groups(folders).into_iter().flatten().map(|(path, host)| (path, host.is_some())).collect(), searched)
+}
+
+/// Loads directory mods using the existing host delegation and fallback rules.
+pub fn load_mods() {
+    let blocked = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
+    let (folders, searched) = discover_mod_folders();
+    let groups = mod_groups(folders);
+    let files = groups.iter().flatten().map(|(path, host)| (path.clone(), host.is_some())).collect();
+    larp_hle::settings::mod_list::start(discover_mods, (files, searched), blocked, |enabled, report| {
+        let folders = selected_folders(groups, enabled);
+        load_folders(folders, load_library, |event| match event {
+            ModEvent::Loaded(dll) => {
+                report(&dll, "mods.loaded");
+                let name = file_stem(&dll);
+                tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
+                eprintln!("Mod {name} loaded ({}).", dll.display());
+            }
+            ModEvent::Failed(dll, code) => {
+                report(&dll, "mods.load_failed");
+                let name = file_stem(&dll);
+                tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
+                eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+            }
+            ModEvent::LeftToHost { asi, host } => {
+                report(&asi, "mods.managed");
+                let name = file_stem(&asi);
+                let host_file = host.file_name().unwrap_or_default().to_string_lossy();
+                tracing::info!(
+                    mod_name = %name,
+                    path = %asi.display(),
+                    host = %host.display(),
+                    "mod left to its plugin host"
+                );
+                eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
+            }
+        });
     });
+}
+
+fn selected_folders(groups: ModGroups, enabled: &dyn Fn(&Path) -> bool) -> Vec<Vec<PathBuf>> {
+    groups.into_iter().map(|group| group.into_iter().filter_map(|(path, host)| {
+        enabled(host.as_deref().unwrap_or(&path)).then_some(path)
+    }).collect()).collect()
+}
+
+fn scan_mod_folders(dirs: &[PathBuf]) -> (Vec<Vec<PathBuf>>, Vec<PathBuf>) {
+    dirs.iter().filter_map(|dir| {
+        let entries = std::fs::read_dir(dir).ok()?;
+        let mods = entries.flatten().map(|e| e.path())
+            .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi"))).collect();
+        Some((mods, dir.clone()))
+    }).unzip()
 }
 
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
@@ -544,6 +579,56 @@ mod load_folders_tests {
 
     fn paths(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn scanning_respects_folder_order_and_skips_missing_folders() {
+        let root = std::env::temp_dir().join(format!("larp-mods-test-{}", std::process::id()));
+        let first = root.join("shared mods");
+        let second = root.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        for path in [first.join("Mod.DLL"), first.join("ignored.txt"), second.join("mod.dll"), second.join("other.asi")] {
+            std::fs::write(path, []).unwrap();
+        }
+        let (folders, searched) = scan_mod_folders(&[first.clone(), root.join("missing"), second.clone()]);
+        let selected = run(selected_folders(mod_groups(folders), &|_| true), &[]).0;
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(searched, vec![first.clone(), second.clone()]);
+        assert_eq!(selected, vec![first.join("Mod.DLL"), second.join("other.asi")]);
+    }
+
+    #[test]
+    fn scanned_folders_respect_vicehook_loading_and_priority() {
+        let root = std::env::temp_dir().join(format!("larp-mods-host-test-{}", std::process::id()));
+        let shared = root.join("shared mods");
+        let default = root.join("default");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&default).unwrap();
+        for path in [shared.join("ViceHook.dll"), shared.join("Plugin.asi"), default.join("vicehook.dll"), default.join("Other.asi")] {
+            std::fs::write(path, []).unwrap();
+        }
+        let (folders, _) = scan_mod_folders(&[shared.clone(), default.clone()]);
+        let (asked, events) = run(folders.clone(), &[]);
+        assert_eq!(asked, vec![shared.join("ViceHook.dll"), default.join("Other.asi")]);
+        assert_eq!(events[1], ModEvent::LeftToHost { asi: shared.join("Plugin.asi"), host: shared.join("ViceHook.dll") });
+        let (asked, _) = run(folders, &["ViceHook.dll"]);
+        assert_eq!(asked, vec![shared.join("ViceHook.dll"), shared.join("Plugin.asi"), default.join("Other.asi")]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_asi_follow_the_winning_hosts_selection() {
+        let groups = || mod_groups(vec![
+            folder("shared", &["ViceHook.dll", "Plugin.asi"]),
+            folder("default", &["vicehook.dll", "Other.asi"]),
+        ]);
+        assert_eq!(run(selected_folders(groups(), &|_| true), &[]).0,
+            paths(&["shared/ViceHook.dll", "default/Other.asi"]));
+        assert_eq!(run(selected_folders(groups(), &|p| p.file_name().unwrap() != "ViceHook.dll"), &[]).0,
+            paths(&["default/Other.asi"]));
+        assert_eq!(run(selected_folders(groups(), &|_| true), &["ViceHook.dll"]).0,
+            paths(&["shared/ViceHook.dll", "shared/Plugin.asi", "default/Other.asi"]));
     }
 
     #[test]
