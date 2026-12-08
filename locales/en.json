@@ -7,6 +7,7 @@
     ],
     "messages": {
         "mods.title": "Mods",
+        "mods.detected": "Detected mods",
         "mods.empty": "No mods found",
         "mods.next_launch": "Next launch",
         "mods.help": "Changes take effect after restarting the game. No mods are loaded or unloaded now.",

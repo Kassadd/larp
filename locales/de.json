@@ -10,6 +10,7 @@
     ],
     "messages": {
         "mods.title": "Mods",
+        "mods.detected": "Gefundene Mods",
         "mods.empty": "Keine Mods gefunden",
         "mods.next_launch": "Nächster Start",
         "mods.help": "Änderungen gelten nach dem Neustart des Spiels. Jetzt werden keine Mods geladen oder entladen.",

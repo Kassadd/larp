@@ -9,6 +9,7 @@
     ],
     "messages": {
         "mods.title": "模組",
+        "mods.detected": "偵測到的模組",
         "mods.empty": "找不到模組",
         "mods.next_launch": "下次啟動",
         "mods.help": "變更將在重新啟動遊戲後生效。現在不會載入或卸載任何模組。",

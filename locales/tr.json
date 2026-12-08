@@ -7,6 +7,7 @@
     ],
     "messages": {
         "mods.title": "Modlar",
+        "mods.detected": "Bulunan modlar",
         "mods.empty": "Mod bulunamadı",
         "mods.next_launch": "Sonraki açılış",
         "mods.help": "Değişiklikler oyun yeniden başlatılınca uygulanır. Şimdi hiçbir mod yüklenmez veya kaldırılmaz.",

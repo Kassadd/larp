@@ -10,6 +10,7 @@
     ],
     "messages": {
         "mods.title": "模组",
+        "mods.detected": "检测到的模组",
         "mods.empty": "未找到模组",
         "mods.next_launch": "下次启动",
         "mods.help": "更改将在重启游戏后生效。现在不会加载或卸载任何模组。",

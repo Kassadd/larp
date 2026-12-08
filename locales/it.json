@@ -7,6 +7,7 @@
     ],
     "messages": {
         "mods.title": "Mod",
+        "mods.detected": "Mod rilevate",
         "mods.empty": "Nessuna mod trovata",
         "mods.next_launch": "Prossimo avvio",
         "mods.help": "Le modifiche si applicano al riavvio del gioco. Ora non viene caricata o scaricata alcuna mod.",

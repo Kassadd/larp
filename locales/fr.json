@@ -10,6 +10,7 @@
     ],
     "messages": {
         "mods.title": "Mods",
+        "mods.detected": "Mods détectés",
         "mods.empty": "Aucun mod trouvé",
         "mods.next_launch": "Prochain démarrage",
         "mods.help": "Les changements prennent effet au redémarrage du jeu. Aucun mod n’est chargé ni déchargé maintenant.",

@@ -482,6 +482,7 @@ struct View {
     tab: usize,
     lines: Vec<Line>,
     picked: usize,
+    counter_in_footer: bool,
     help_title: String,
     help_text: String,
     options: Vec<(String, bool)>,
@@ -867,6 +868,7 @@ fn view(s: &State) -> View {
         tab,
         lines,
         picked,
+        counter_in_footer: false,
         help_title: upper(&help_title, chinese),
         help_text,
         options,
@@ -977,11 +979,11 @@ pub(super) fn show_mods(s: &State, pad: bool) {
     let tag = s.menu.mods_language;
     let text = |key| larp_core::i18n::text_for(tag, key).to_owned();
     v.chinese = tag.starts_with("zh");
-    let title = text("mods.title");
-    v.title = title.clone();
-    v.tabs = vec![title];
+    v.title = text("mods.title");
+    v.tabs = vec![text("mods.detected")];
     v.tab = 0;
     v.picked = s.menu.mod_cursor;
+    v.counter_in_footer = true;
     v.lines = catalog.entries.iter().map(|entry| {
         let enabled = catalog.enabled(&entry.path);
         Line::Row {
@@ -1720,14 +1722,19 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
         }
     }
-    // Where the row picked is in the list, under it at the left: "17 / 24".
+    // Keep the Mods counter level with the footer controls.
+    let foot_mid = geo.y(1036.0);
+    let mut note_left = geo.x(33.0);
     if counter.0 > 0 {
-        let (cf, cy) = ((BODY_FACE, geo.px(23.0), 400), geo.y(879.0));
+        let (cf, cy) = ((BODY_FACE, geo.px(23.0), 400), if v.counter_in_footer { foot_mid } else { geo.y(879.0) });
         let here = counter.0.to_string();
         let rest = format!("  /  {}", counter.1);
         c.text(geo.x(lx0), cy, &here, cf, WHITE);
         let hw = c.width(&here, cf);
         c.text(geo.x(lx0) + hw, cy, &rest, cf, DIM);
+        if v.counter_in_footer {
+            note_left = geo.x(lx0) + hw + c.width(&rest, cf) + geo.s(24.0);
+        }
     }
     // More above or below: a thin light bar at the list's right, as long as the part shown.
     let total = content_end - top;
@@ -1808,7 +1815,6 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     }
 
     // The foot: what the menu says, and the buttons.
-    let foot_mid = geo.y(1036.0);
     let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev().filter(|(word, _)| !word.is_empty()) {
@@ -1817,10 +1823,14 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     }
     if let Some(note) = &v.foot_note {
         let f = (BODY_FACE, geo.px(24.0), 400);
-        let beside = right - geo.x(33.0);
-        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
+        let beside = right - note_left;
+        let (left, mid, room) = if c.width(note, f) <= beside {
+            (note_left, foot_mid, beside)
+        } else {
+            (geo.x(33.0), geo.y(990.0), geo.s(1851.0))
+        };
         let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
+        c.text(left, mid, &note, f, PINK);
     }
 
     // Reset the tab? Over all of it.
@@ -1891,6 +1901,7 @@ mod tests {
             tab: 5,
             lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
             picked: 1,
+            counter_in_footer: false,
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),
             options: vec![("a".into(), true), ("b".into(), false)],
@@ -1939,6 +1950,7 @@ mod tests {
 
         let mut view = sample(false);
         view.see = 0;
+        view.counter_in_footer = true;
         view.paths.push(("LARP_MODS_DIR".into(), path.into()));
         let (_, _, pixels) = paint(&view, 1280, 720).unwrap();
         assert!(pixels.iter().all(|p| p[3] == 255));

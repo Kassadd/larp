@@ -6,6 +6,7 @@
     ],
     "messages": {
         "mods.title": "Mody",
+        "mods.detected": "Wykryte mody",
         "mods.empty": "Nie znaleziono modów",
         "mods.next_launch": "Następne uruchomienie",
         "mods.help": "Zmiany zaczną obowiązywać po ponownym uruchomieniu gry. Żadne mody nie są teraz ładowane ani wyładowywane.",
