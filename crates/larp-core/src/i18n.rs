@@ -145,6 +145,11 @@ pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }
 
+/// Looks up a string without changing the application's selected language.
+pub fn text_for(tag: &str, key: &'static str) -> &'static str {
+    lookup_in(&CATALOGS[find_index(tag).unwrap_or(ENGLISH)], key).unwrap_or(key)
+}
+
 fn lookup_in(selected: &'static Catalog, key: &str) -> Option<&'static str> {
     selected.message(key).or_else(|| CATALOGS[ENGLISH].message(key))
 }
@@ -204,6 +209,15 @@ pub fn display_width(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_catalog_lookup_preserves_the_selected_language() {
+        let before = language();
+        assert_eq!(text_for("es-MX", "mods.next_launch"), "Próximo arranque");
+        assert_eq!(text_for("de", "mods.next_launch"), "Nächster Start");
+        assert_eq!(text_for("ja", "mods.next_launch"), "Next launch");
+        assert_eq!(language(), before);
+    }
     use std::collections::BTreeSet;
 
     #[test]
