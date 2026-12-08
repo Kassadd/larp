@@ -229,38 +229,36 @@ unsafe extern "system" fn lookup_text(
         return stock;
     }
     if stock.is_null() {
-        return c"LARP Settings".as_ptr();
+        return c"Settings PC".as_ptr();
     }
     // SAFETY: a successful title lookup returns a NUL-terminated string.
     let stock = unsafe { std::ffi::CStr::from_ptr(stock) }.to_bytes();
     localized_label(stock)
 }
 
+/// The title's own word for settings, in whatever language it is set to.
 fn localized_label(stock: &[u8]) -> *const std::ffi::c_char {
-    match stock {
-        b"" | b"Settings" => c"LARP Settings".as_ptr(),
-        b"Ajustes" => c"Ajustes de LARP".as_ptr(),
-        localized => {
-            let suffix = b" (LARP)";
-            let mut labels = LABELS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(label) = labels
-                .iter()
-                .find(|label| label.as_bytes().strip_suffix(suffix) == Some(localized))
-            {
-                return label.as_ptr();
-            }
-            // CString owns a separate allocation. Its bytes stay live for the
-            // title even when it retains a pointer across language changes.
-            let mut label = localized.to_vec();
-            label.extend_from_slice(suffix);
-            let Ok(label) = std::ffi::CString::new(label) else {
-                return c"LARP Settings".as_ptr();
-            };
-            let ptr = label.as_ptr();
-            labels.push(label);
-            ptr
-        }
+    if stock.is_empty() {
+        return c"Settings PC".as_ptr();
     }
+    let suffix = b" PC";
+    let mut labels = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(label) = labels
+        .iter()
+        .find(|label| label.as_bytes().strip_suffix(suffix) == Some(stock))
+    {
+        return label.as_ptr();
+    }
+    // CString owns a separate allocation. Its bytes stay live for the
+    // title even when it retains a pointer across language changes.
+    let mut label = stock.to_vec();
+    label.extend_from_slice(suffix);
+    let Ok(label) = std::ffi::CString::new(label) else {
+        return c"Settings PC".as_ptr();
+    };
+    let ptr = label.as_ptr();
+    labels.push(label);
+    ptr
 }
 
 /// Takes the pause menu's own open event; every other event is the title's.
@@ -281,10 +279,11 @@ mod tests {
     #[test]
     fn pause_label_follows_the_titles_translation() {
         for (stock, expected) in [
-            (c"Settings", c"LARP Settings"),
-            (c"Ajustes", c"Ajustes de LARP"),
-            (c"Paramètres", c"Paramètres (LARP)"),
-            (c"設定", c"設定 (LARP)"),
+            (c"Settings", c"Settings PC"),
+            (c"Ajustes", c"Ajustes PC"),
+            (c"Paramètres", c"Paramètres PC"),
+            (c"設定", c"設定 PC"),
+            (c"", c"Settings PC"),
         ] {
             let label = localized_label(stock.to_bytes());
             assert_eq!(unsafe { CStr::from_ptr(label) }, expected);
