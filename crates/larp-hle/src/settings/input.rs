@@ -99,7 +99,8 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "settings::input::tests::f10_and_mods_child"])
             .output().unwrap();
-        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed; 0 failed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]

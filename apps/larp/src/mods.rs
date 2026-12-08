@@ -292,7 +292,7 @@ fn discover_mods() -> larp_hle::settings::mod_list::Discovery {
         dirs.push(local.join("larp").join("mods"));
     }
 
-    mod_files(false, configured.as_deref(), &dirs)
+    mod_files(configured.as_deref(), &dirs)
 }
 
 pub fn load_mods() {
@@ -314,10 +314,7 @@ pub fn load_mods() {
     });
 }
 
-fn mod_files(disabled: bool, configured: Option<&Path>, dirs: &[PathBuf]) -> (Vec<PathBuf>, Vec<(PathBuf, bool, bool)>) {
-    if disabled {
-        return (Vec::new(), Vec::new());
-    }
+fn mod_files(configured: Option<&Path>, dirs: &[PathBuf]) -> larp_hle::settings::mod_list::Discovery {
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut dlls = Vec::new();
     let mut searched = Vec::new();
@@ -468,14 +465,13 @@ mod mod_files_tests {
             std::fs::write(path, []).unwrap();
         }
         let defaults = std::slice::from_ref(&second);
-        assert!(mod_files(true, Some(&first), defaults).0.is_empty());
-        let (selected, searched) = mod_files(false, Some(&first), defaults);
+        let (selected, searched) = mod_files(Some(&first), defaults);
         assert_eq!(searched, vec![(first.clone(), true, true), (second.clone(), false, true)]);
         let missing = root.join("missing");
-        let (_, searched) = mod_files(false, Some(&missing), defaults);
+        let (_, searched) = mod_files(Some(&missing), defaults);
         assert_eq!(searched.first(), Some(&(missing.clone(), true, false)));
         let fallback = [None, Some(Path::new("relative/mods")), Some(missing.as_path())]
-            .map(|configured| mod_files(false, configured, defaults).0);
+            .map(|configured| mod_files(configured, defaults).0);
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(selected, vec![first.join("Mod.DLL"), second.join("other.asi")]);
         for found in fallback {
