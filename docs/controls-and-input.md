@@ -140,4 +140,8 @@ Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xin
 1. Create a **`mods`** folder inside your `Larp\` folder (`Larp\mods\`).
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Larp\mods\`.
 3. **Z-ROX Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `larp.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
-4. Set `$env:LARP_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+4. Set `$env:LARP_NO_MODS = '1'` if you want to temporarily skip all mods loaded from these directories.
+
+On supported builds, **Pause → Mods** lists the DLL/ASI files found at startup and lets you choose which to load the next time the game starts. Nothing is loaded or unloaded while playing. Newly discovered mods are enabled by default. A DLL installed as a proxy beside `larp.exe` is not controlled by this menu.
+
+If a mod prevents startup, launch with `LARP_NO_MODS=1` or edit `disabled-mods.txt` in the data directory (`LARP_DATA_DIR`, default `%LOCALAPPDATA%\larp\data`). Put one filename with its extension on each line, without its path. The name applies across build folders and is matched ASCII case-insensitively.

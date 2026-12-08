@@ -293,27 +293,31 @@ pub fn load_mods() {
         dirs.push(local.join("larp").join("mods"));
     }
 
-    for dll in mod_files(disabled, configured.as_deref(), &dirs) {
+    let (files, searched) = mod_files(false, configured.as_deref(), &dirs);
+    larp_hle::settings::mod_list::start(files, searched, disabled, |dll| {
         let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match load_library(&dll) {
+        match load_library(dll) {
             Ok(()) => {
                 tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
                 eprintln!("Mod {name} loaded ({}).", dll.display());
+                true
             }
             Err(code) => {
                 tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
                 eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+                false
             }
         }
-    }
+    });
 }
 
-fn mod_files(disabled: bool, configured: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
+fn mod_files(disabled: bool, configured: Option<&Path>, dirs: &[PathBuf]) -> (Vec<PathBuf>, Vec<(PathBuf, bool, bool)>) {
     if disabled {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let mut seen_names: HashSet<String> = HashSet::new();
-    let mut dlls: Vec<PathBuf> = Vec::new();
+    let mut dlls = Vec::new();
+    let mut searched = Vec::new();
     let configured = configured.filter(|path| {
         if !path.is_absolute() {
             tracing::warn!(path = %path.display(), "LARP_MODS_DIR must be an absolute path; ignored");
@@ -322,7 +326,9 @@ fn mod_files(disabled: bool, configured: Option<&Path>, dirs: &[PathBuf]) -> Vec
     });
 
     for (dir, explicit) in configured.into_iter().map(|p| (p, true)).chain(dirs.iter().map(|p| (p.as_path(), false))) {
-        let entries = match std::fs::read_dir(dir) {
+        let entries = std::fs::read_dir(dir);
+        searched.push((dir.to_owned(), explicit, entries.is_ok()));
+        let entries = match entries {
             Ok(entries) => entries,
             Err(error) => {
                 if explicit {
@@ -351,7 +357,7 @@ fn mod_files(disabled: bool, configured: Option<&Path>, dirs: &[PathBuf]) -> Vec
         }
     }
 
-    dlls
+    (dlls, searched)
 }
 
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
@@ -459,10 +465,14 @@ mod mod_files_tests {
             std::fs::write(path, []).unwrap();
         }
         let defaults = std::slice::from_ref(&second);
-        assert!(mod_files(true, Some(&first), defaults).is_empty());
-        let selected = mod_files(false, Some(&first), defaults);
-        let fallback = [None, Some(Path::new("relative/mods")), Some(root.join("missing").as_path())]
-            .map(|configured| mod_files(false, configured, defaults));
+        assert!(mod_files(true, Some(&first), defaults).0.is_empty());
+        let (selected, searched) = mod_files(false, Some(&first), defaults);
+        assert_eq!(searched, vec![(first.clone(), true, true), (second.clone(), false, true)]);
+        let missing = root.join("missing");
+        let (_, searched) = mod_files(false, Some(&missing), defaults);
+        assert_eq!(searched.first(), Some(&(missing.clone(), true, false)));
+        let fallback = [None, Some(Path::new("relative/mods")), Some(missing.as_path())]
+            .map(|configured| mod_files(false, configured, defaults).0);
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(selected, vec![first.join("Mod.DLL"), second.join("other.asi")]);
         for found in fallback {

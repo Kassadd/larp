@@ -22,6 +22,8 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+mod language;
+pub mod mod_list;
 pub mod pause;
 mod share;
 

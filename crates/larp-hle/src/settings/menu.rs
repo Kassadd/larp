@@ -33,6 +33,11 @@ pub const RESET: u32 = 0x400;
 pub const RESET_ALL: u32 = 0x800;
 
 static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static MODS_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn request_mods() {
+    MODS_REQUESTED.store(true, Ordering::Release);
+}
 
 /// Schedules an open on the input poll so the activating press is consumed.
 pub(super) fn request_open() {
@@ -154,6 +159,9 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    pub(super) mods: bool,
+    pub(super) mod_cursor: usize,
+    pub(super) mods_language: &'static str,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -498,10 +506,17 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
+    let mods_requested = MODS_REQUESTED.swap(false, Ordering::AcqRel);
+    let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel) || mods_requested;
     if open_requested || pressed & TOGGLE != 0 {
         if !s.menu.open {
             s.menu.open = true;
+            s.menu.mods = mods_requested;
+            s.menu.mod_cursor = 0;
+            if mods_requested {
+                s.menu.mods_language = super::language::title_language().unwrap_or("en");
+                tracing::info!(language = s.menu.mods_language, "Mods screen follows title language");
+            }
             super::set_menu_open(true);
             overlay::set_hide_title_interface(true);
             s.menu.swallow = None;
@@ -548,6 +563,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.mods = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
     s.menu.edit = None;
@@ -579,6 +595,27 @@ fn keep_cursor_in_view(s: &mut State) {
 }
 
 fn act_on(s: &mut State, act: u32) {
+    if s.menu.mods {
+        if act & BACK != 0 {
+            close(s);
+            return;
+        }
+        let mut catalog = super::mod_list::CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+        let count = catalog.entries.len();
+        if count != 0 {
+            if act & UP != 0 {
+                s.menu.mod_cursor = (s.menu.mod_cursor + count - 1) % count;
+            } else if act & DOWN != 0 {
+                s.menu.mod_cursor = (s.menu.mod_cursor + 1) % count;
+            } else if act & CONFIRM != 0 && !catalog.blocked && catalog.error.is_none() {
+                s.menu.note = catalog.toggle(s.menu.mod_cursor).err().map(|e| {
+                    let label = larp_core::i18n::text_for(s.menu.mods_language, "mods.save_error");
+                    format!("{label}: {e}")
+                });
+            }
+        }
+        return;
+    }
     if !classic(s) {
         super::look::act_on(s, act);
         return;
@@ -1243,6 +1280,10 @@ fn show_controls(s: &State) {
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &State) {
+    if s.menu.mods {
+        super::look::show_mods(s, s.menu.last_pad_buttons != 0);
+        return;
+    }
     if !classic(s) && super::look::show(s) {
         return;
     }

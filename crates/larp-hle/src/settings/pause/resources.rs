@@ -75,8 +75,17 @@ fn screen(source: &[u8]) -> Vec<u8> {
             (48_906..48_922, "LARP_PAUSE_SETTINGS", true),
         ],
     );
+    let mods = clone_object(
+        source,
+        42_533..49_476,
+        &[
+            (43_104..43_120, "to_larp_mods", true),
+            (44_918..44_948, "PREFAB_List_Item_LarpMods", true),
+            (48_906..48_922, "LARP_PAUSE_MODS", true),
+        ],
+    );
     let (before, after) = source.split_at(49_476);
-    [before, &row, after].concat()
+    [before, &row, &mods, after].concat()
 }
 
 fn flow(source: &[u8]) -> Vec<u8> {
@@ -96,13 +105,27 @@ fn flow(source: &[u8]) -> Vec<u8> {
             (8_111..8_125, "LARP_OPEN_SETTINGS", true),
         ],
     );
+    let mods_link = clone_object(
+        source,
+        3_909..3_983,
+        &[(3_919..3_932, "to_larp_mods", false), (3_958..3_975, "larp_mods_event", true)],
+    );
+    let mods_event = clone_object(
+        source,
+        8_026..8_187,
+        &[(8_044..8_063, "larp_mods_event", true), (8_111..8_125, "LARP_OPEN_MODS", true)],
+    );
     let return_link = clone_object(source, 5_436..5_540, &[(5_454..5_460, "next", false)]);
     let close_objects = [0xff; 4];
     [
         &source[..3_983],
         &link,
+        &mods_link,
         &source[3_983..10_323],
         &event,
+        &return_link,
+        &close_objects,
+        &mods_event,
         &return_link,
         &close_objects,
         &source[10_323..],

@@ -488,6 +488,7 @@ struct View {
     /// The option the cursor is on while a value is chosen from the list.
     pub(super) choosing: Option<usize>,
     notes: Vec<String>,
+    paths: Vec<(String, String)>,
     foot_note: Option<String>,
     pad: bool,
     ask_reset: bool,
@@ -871,6 +872,7 @@ fn view(s: &State) -> View {
         options,
         choosing: s.menu.look.choosing,
         notes,
+        paths: Vec::new(),
         foot_note,
         pad: s.menu.look.pad,
         ask_reset: s.menu.look.ask_reset,
@@ -966,7 +968,78 @@ pub(super) fn show(s: &State) -> bool {
     if s.opts.is_empty() {
         return false;
     }
-    let v = view(s);
+    show_view(view(s))
+}
+
+pub(super) fn show_mods(s: &State, pad: bool) {
+    let mut v = view(s);
+    let catalog = super::mod_list::CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+    let tag = s.menu.mods_language;
+    let text = |key| larp_core::i18n::text_for(tag, key).to_owned();
+    v.chinese = tag.starts_with("zh");
+    let title = text("mods.title");
+    v.title = title.clone();
+    v.tabs = vec![title];
+    v.tab = 0;
+    v.picked = s.menu.mod_cursor;
+    v.lines = catalog.entries.iter().map(|entry| {
+        let enabled = catalog.enabled(&entry.path);
+        Line::Row {
+            label: entry.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            value: text(if enabled { "menu.choice.on" } else { "menu.choice.off" }),
+            values: Vec::new(),
+            control: Control::Switch(enabled),
+            dim: catalog.blocked || catalog.error.is_some(),
+            pending: enabled != entry.started_enabled,
+        }
+    }).collect();
+    if v.lines.is_empty() {
+        v.lines.push(Line::Heading(text("mods.empty")));
+    }
+    let selected = catalog.entries.get(v.picked);
+    v.help_title = text("mods.next_launch");
+    v.help_text = text("mods.help");
+    v.notes = selected.map(|entry| {
+        let status = text(entry.status);
+        vec![format!("{}\t{status}", text("mods.this_run"))]
+    }).unwrap_or_default();
+    v.paths = selected.map(|entry| vec![(String::new(), entry.shown_path.clone())]).unwrap_or_default();
+    let folders = catalog.searched.iter().filter(|(_, explicit, readable)| *explicit || *readable);
+    if folders.clone().next().is_some() {
+        v.paths.push((text("mods.search_folders"), String::new()));
+    }
+    v.paths.extend(folders.map(|(path, explicit, readable)| {
+        let label = if !*readable {
+            format!("LARP_MODS_DIR ({})", text("mods.unavailable"))
+        } else if *explicit {
+            "LARP_MODS_DIR".to_owned()
+        } else {
+            String::new()
+        };
+        (label, path.clone())
+    }));
+    v.see = 0;
+    v.foot_note = s.menu.note.clone()
+        .or_else(|| catalog.error.as_ref().map(|error| format!("{}: {error}", text("mods.read_error"))))
+        .or_else(|| catalog.blocked.then(|| "LARP_NO_MODS=1".to_owned()));
+    v.options.clear();
+    v.choosing = None;
+    v.ask_reset = false;
+    v.pad = pad;
+    v.words.buttons[0..3].fill((String::new(), ' '));
+    v.words.buttons[4].0 = upper(&text("look.foot.back"), v.chinese);
+    v.words.buttons[3].0 = if selected.is_some() && !catalog.blocked && catalog.error.is_none() {
+        upper(&text("mods.toggle"), v.chinese)
+    } else {
+        String::new()
+    };
+    drop(catalog);
+    if !show_view(v) {
+        tracing::warn!("LARP Mods: F10 renderer is not available");
+    }
+}
+
+fn show_view(v: View) -> bool {
     // A first painting here, small, tells whether GDI paints at all.
     if paint(&v, 320, 180).is_none() {
         return false;
@@ -1172,6 +1245,21 @@ impl Canvas {
         let chars: Vec<char> = text.chars().collect();
         for n in (0..chars.len()).rev() {
             let cut = chars[..n].iter().collect::<String>().trim_end().to_owned() + "…";
+            if self.width(&cut, font) <= room {
+                return cut;
+            }
+        }
+        String::new()
+    }
+
+    fn fitted_path(&mut self, path: &str, font: Font, room: f32) -> String {
+        if self.width(path, font) <= room {
+            return path.to_owned();
+        }
+        let chars: Vec<char> = path.chars().collect();
+        for n in (0..chars.len()).rev() {
+            let (start, end) = (n / 3, n - n / 3);
+            let cut: String = chars[..start].iter().chain(&['…']).chain(&chars[chars.len() - end..]).collect();
             if self.width(&cut, font) <= room {
                 return cut;
             }
@@ -1560,7 +1648,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     let right_key = (room0 + row_len.min(room) + geo.s(35.0)).min(room1 + geo.s(35.0));
-    for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)] {
+    for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)].into_iter().take(if v.tabs.len() > 1 { 2 } else { 0 }) {
         let kf = (HEAD_FACE, geo.px(19.0), 700);
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
@@ -1696,11 +1784,34 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
 
+    if !v.paths.is_empty() {
+        let left = geo.x(hx0);
+        let room = geo.s(hx1 - hx0);
+        let badge = (BODY_FACE, geo.px(18.0), 400);
+        for (label, path) in &v.paths {
+            if hy > 955.0 { break; }
+            if path.is_empty() {
+                hy += 12.0;
+                let label = c.fitted(label, help_strong, room);
+                c.text(left, geo.y(hy), &label, help_strong, PINK);
+            } else {
+                let label = c.fitted(label, badge, room * 0.4);
+                let gap = if label.is_empty() { 0.0 } else { c.width(&label, badge) + geo.s(12.0) };
+                let path = c.fitted_path(path, help_font, room - gap);
+                c.text(left, geo.y(hy), &path, help_font, WHITE);
+                if !label.is_empty() {
+                    c.text_right(geo.x(hx1), geo.y(hy), &label, badge, DIM);
+                }
+            }
+            hy += step;
+        }
+    }
+
     // The foot: what the menu says, and the buttons.
     let foot_mid = geo.y(1036.0);
     let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
-    for (word, key) in v.words.buttons.iter().rev() {
+    for (word, key) in v.words.buttons.iter().rev().filter(|(word, _)| !word.is_empty()) {
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
         right -= geo.s(36.0);
     }
@@ -1788,6 +1899,7 @@ mod tests {
             foot_note: Some("pending".into()),
             pad: false,
             ask_reset,
+            paths: Vec::new(),
             see: 20,
             text: 1.0,
             words: Words {
@@ -1811,6 +1923,25 @@ mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    #[test]
+    fn mods_paths_fit_and_the_background_can_be_opaque() {
+        let mut canvas = Canvas::new(320, 180, false).unwrap();
+        let font = (BODY_FACE, 20, 400);
+        let path = "/2TB/Juegos/una carpeta muy larga/otro nivel/larp/mods";
+        let room = canvas.width("/2TB/…/larp/mods", font) + 8.0;
+        let fitted = canvas.fitted_path(path, font, room);
+        assert!(fitted.starts_with('/'), "{fitted}");
+        assert!(fitted.ends_with("/mods"), "{fitted}");
+        assert!(fitted.contains('…') && canvas.width(&fitted, font) <= room);
+        assert!(canvas.fitted_path(path, font, 0.0).is_empty());
+
+        let mut view = sample(false);
+        view.see = 0;
+        view.paths.push(("LARP_MODS_DIR".into(), path.into()));
+        let (_, _, pixels) = paint(&view, 1280, 720).unwrap();
+        assert!(pixels.iter().all(|p| p[3] == 255));
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

@@ -14,6 +14,8 @@ use larp_loader::{
 // Series 1.0.2.1: the pause menu's own resources, found by content hash.
 const OPEN_LARP_SETTINGS: u32 = 0xb7feaa4a;
 const LABEL_KEY: u32 = 0x53860577;
+const OPEN_LARP_MODS: u32 = 0xf67fd0cf;
+const MODS_LABEL_KEY: u32 = 0x5df77e11;
 // The stock pause row's PM_INDX_SET text key, resolved by the game's language.
 const SETTINGS_LABEL_KEY: u32 = 0x2226fb22;
 static LABELS: Mutex<Vec<std::ffi::CString>> = Mutex::new(Vec::new());
@@ -81,6 +83,8 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
         unsafe { callhook::redirect_call(site, constructor, observe_rbf_stream) }
             .map_err(|_| "failed to trace RBF input stream")?;
     }
+    // SAFETY: same recognized, mapped title image as the pause hooks above.
+    unsafe { super::language::install(image) };
     ACTIVE.store(true, Ordering::Release);
     // The pause menu's own open event, through the shared dispatcher.
     crate::scriptevents::register(takes_event);
@@ -207,6 +211,9 @@ unsafe extern "system" fn lookup_text(
     key: u32,
     policy: u32,
 ) -> *const std::ffi::c_char {
+    if key == MODS_LABEL_KEY {
+        return c"Mods".as_ptr();
+    }
     // SAFETY: the detour publishes the original trampoline before it patches
     // the entry, and the trampoline has the title's text lookup ABI.
     let original = unsafe {
@@ -265,6 +272,11 @@ fn localized_label(stock: &[u8]) -> *const std::ffi::c_char {
 
 /// Takes the pause menu's own open event; every other event is the title's.
 fn takes_event(event: u32) -> bool {
+    if ACTIVE.load(Ordering::Acquire) && event == OPEN_LARP_MODS {
+        tracing::info!("pause menu: opening LARP Mods");
+        super::menu::request_mods();
+        return true;
+    }
     if ACTIVE.load(Ordering::Acquire) && event == OPEN_LARP_SETTINGS {
         tracing::info!("pause menu: opening LARP settings");
         super::menu::request_open();
