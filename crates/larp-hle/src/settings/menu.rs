@@ -503,7 +503,6 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if !s.menu.open {
             s.menu.open = true;
             super::set_menu_open(true);
-            overlay::set_hide_title_interface(true);
             s.menu.swallow = None;
             show(s);
         } else if !open_requested {
@@ -563,7 +562,6 @@ pub(super) fn close(s: &mut State) {
         &s.menu.last_vks,
         Instant::now(),
     ));
-    overlay::set_hide_title_interface(false);
     overlay::hide();
 }
 
