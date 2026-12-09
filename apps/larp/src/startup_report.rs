@@ -240,7 +240,7 @@ fn summarize(log: &str) -> Result<String> {
         };
         first.get_or_insert(at);
         if rest.trim_start().starts_with("ERROR larp_gpu::host: ")
-            && rest.contains("host GPU device removed")
+            && (rest.contains("host GPU device removed") || rest.contains("; device removed: "))
         {
             device_lost = true;
         }
@@ -306,7 +306,7 @@ fn summarize(log: &str) -> Result<String> {
         if let [_, Some(queued), Some(input), _] = events {
             let _ = writeln!(
                 lines,
-                "  Queue complete to menu input release: {:.2} s",
+                "  Earlier pipelines queued to menu input release: {:.2} s",
                 secs(input, queued)
             );
         }
@@ -389,7 +389,7 @@ mod tests {
                 .any(|line| line.trim_start().starts_with("D3D12 device ready")
                     && line.ends_with("+0.92 s"))
         );
-        assert!(report.contains("Queue complete to menu input release: 1114.27 s"));
+        assert!(report.contains("Earlier pipelines queued to menu input release: 1114.27 s"));
         assert!(report.contains("The 22.96 s from input release to render setup"));
         assert!(report.contains("Pipelines made without a blob: 90274"));
         assert!(report.contains("Pipeline wait during render setup: 0 ms"));
@@ -448,6 +448,15 @@ mod tests {
         assert!(report.contains("26.4 FPS | 6934 draws/frame | ~64% GPU busy"));
         assert!(report.contains("GPU device removal was recorded"));
         assert!(report.contains("Title exit code: -2005270523"));
+        let copy_failure = log.replace(
+            "host GPU device removed after a submission",
+            "copy queue: submission failed; device removed: DXGI_ERROR_DEVICE_REMOVED",
+        );
+        assert!(
+            summarize(&copy_failure)
+                .unwrap()
+                .contains("GPU device removal was recorded")
+        );
         let no_render = log
             .lines()
             .filter(|line| !line.contains("render phases are built"))
