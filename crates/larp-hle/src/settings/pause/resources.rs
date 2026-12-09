@@ -81,6 +81,8 @@ fn screen(source: &[u8]) -> Vec<u8> {
         &[
             (43_104..43_120, "to_larp_mods", true),
             (44_918..44_948, "PREFAB_List_Item_LarpMods", true),
+            (46_404..46_423, "index_task_log", true),
+            (46_897..46_922, "index_task_log_focus", true),
             (48_906..48_922, "LARP_PAUSE_MODS", true),
         ],
     );
