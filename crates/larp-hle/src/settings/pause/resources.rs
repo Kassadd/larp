@@ -72,6 +72,8 @@ fn screen(source: &[u8]) -> Vec<u8> {
         &[
             (43_104..43_120, "to_larp_settings", true),
             (44_918..44_948, "PREFAB_List_Item_LarpSettings", true),
+            (46_404..46_423, "index_game", true),
+            (46_897..46_922, "index_game_focus", true),
             (48_906..48_922, "LARP_PAUSE_SETTINGS", true),
         ],
     );
