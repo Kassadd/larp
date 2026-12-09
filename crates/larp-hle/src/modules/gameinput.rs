@@ -1056,6 +1056,8 @@ impl State {
         blocked: bool,
     ) -> Vec<Event> {
         let now = now();
+        #[cfg(windows)]
+        mouse::wine_world_cursor_tick();
         let mut events = std::mem::take(&mut self.pending);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));

@@ -90,6 +90,7 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
 /// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static PLAY_BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
@@ -196,6 +197,9 @@ pub fn keyboard_driving() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
+    if mouse::on_wine() && blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        PLAY_BASE.store(base, Ordering::Release);
+    }
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
@@ -354,6 +358,11 @@ fn in_play(base: usize) -> bool {
             && *((base + SYS_PAUSE) as *const u8) == 0
             && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
     }
+}
+
+pub(crate) fn wine_in_play() -> bool {
+    let base = PLAY_BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
 }
 
 /// Where the local player sits: none on foot, out of play, or when neither

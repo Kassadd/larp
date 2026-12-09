@@ -173,6 +173,9 @@ static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
 /// The mouse has moved on the open map: the map's cursor follows it.
 static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DESKTOP_MOUSE: AtomicBool = AtomicBool::new(false);
+static MAP_GENERATION: Mutex<u64> = Mutex::new(0);
+static MAP_GENERATION_CURRENT: AtomicU64 = AtomicU64::new(0);
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static UI: Mutex<Ui> = Mutex::new(Ui::new());
@@ -337,11 +340,53 @@ pub fn is_map_active() -> bool {
     unsafe { is_map_active_at(base, handler, map_cam, recent) }
 }
 
-fn forget_map() {
-    LIVE_MAP_HANDLER.store(0, Ordering::Release);
-    LIVE_MAP_CAM.store(0, Ordering::Release);
-    LAST_MAP_UPDATE_US.store(0, Ordering::Release);
-    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+pub(crate) fn desktop_mouse() -> bool {
+    DESKTOP_MOUSE.load(Ordering::Acquire)
+}
+
+pub(crate) fn map_generation() -> u64 {
+    MAP_GENERATION_CURRENT.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_desktop_mouse(generation: u64, toggle: bool) -> Option<bool> {
+    let guard = lock(&MAP_GENERATION);
+    if *guard != generation || LIVE_MAP_HANDLER.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let desktop = toggle && !DESKTOP_MOUSE.load(Ordering::Acquire);
+    DESKTOP_MOUSE.store(desktop, Ordering::Release);
+    on_focus_lost();
+    drop(guard);
+    Some(desktop)
+}
+
+fn set_live_map(handler: usize, forget: bool) {
+    if !crate::modules::gameinput::mouse::on_wine() {
+        if !forget {
+            LIVE_MAP_HANDLER.store(handler, Ordering::Release);
+        } else {
+            LIVE_MAP_HANDLER.store(0, Ordering::Release);
+            LIVE_MAP_CAM.store(0, Ordering::Release);
+            LAST_MAP_UPDATE_US.store(0, Ordering::Release);
+            CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+        }
+        return;
+    }
+    let mut generation = lock(&MAP_GENERATION);
+    let current = LIVE_MAP_HANDLER.load(Ordering::Acquire);
+    if forget && current != handler {
+        return;
+    }
+    let next = if forget { 0 } else { handler };
+    if current != next {
+        DESKTOP_MOUSE.store(false, Ordering::Release);
+        LIVE_MAP_HANDLER.store(next, Ordering::Release);
+        LIVE_MAP_CAM.store(0, Ordering::Release);
+        LAST_MAP_UPDATE_US.store(0, Ordering::Release);
+        CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+        *generation = generation.wrapping_add(1);
+        MAP_GENERATION_CURRENT.store(*generation, Ordering::Release);
+    }
 }
 
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
@@ -357,10 +402,14 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
             return;
         }
         if is_map_handler_bound(base, handler) {
-            LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
+            if !crate::modules::gameinput::mouse::on_wine() {
+                LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
+            } else if LIVE_MAP_HANDLER.load(Ordering::Acquire) != handler as usize {
+                set_live_map(handler as usize, false);
+            }
             LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
         } else if LIVE_MAP_HANDLER.load(Ordering::Relaxed) == handler as usize {
-            forget_map();
+            set_live_map(handler as usize, true);
         }
     }
 }
@@ -379,7 +428,7 @@ unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
         {
             return;
         }
-        LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
+        set_live_map(handler as usize, false);
         LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
         if let Some(cam) = widget_from_holder(((handler + 0x30) as *const u64).read_unaligned())
             && (cam & 0x0f) == 0
@@ -393,7 +442,7 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx as usize };
     if handler != 0 && LIVE_MAP_HANDLER.load(Ordering::Acquire) == handler {
-        forget_map();
+        set_live_map(handler, true);
     }
 }
 
@@ -885,7 +934,9 @@ pub(crate) fn on_touchpad_zoom(delta: i32) {
 
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 {
+    if !*ON || BASE.load(Ordering::Relaxed) == 0
+        || (crate::modules::gameinput::mouse::on_wine() && desktop_mouse())
+    {
         return;
     }
     let mut ui = lock(&UI);
@@ -1003,7 +1054,9 @@ pub(crate) fn on_focus_lost() {
 /// The map's share of one poll of the pad: the clicks' pulses.
 pub(crate) fn pad() -> MapPad {
     let mut pad = MapPad::default();
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 {
+    if !*ON || BASE.load(Ordering::Relaxed) == 0
+        || (crate::modules::gameinput::mouse::on_wine() && desktop_mouse())
+    {
         return pad;
     }
     let mut ui = lock(&UI);

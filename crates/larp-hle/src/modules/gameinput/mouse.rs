@@ -2299,6 +2299,119 @@ fn os_show_cursor() {
 }
 
 #[cfg(windows)]
+pub(crate) fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+#[cfg(windows)]
+const WM_WINE_WORLD_CURSOR: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x4e;
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WorldCursorRequest {
+    next: usize,
+    pending: Option<(usize, u64)>,
+    executing: Option<usize>,
+    done: bool,
+}
+
+#[cfg(any(windows, test))]
+impl WorldCursorRequest {
+    fn request(&mut self, now: u64) -> Option<usize> {
+        if self.done || self.executing.is_some() || self.pending.is_some_and(|(_, at)| now.saturating_sub(at) < 500_000) {
+            return None;
+        }
+        self.next = self.next.wrapping_add(1).max(1);
+        self.pending = Some((self.next, now));
+        Some(self.next)
+    }
+
+    fn claim(&mut self, token: usize) -> bool {
+        if self.pending.is_some_and(|(current, _)| current == token) {
+            self.pending = None;
+            self.executing = Some(token);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish(&mut self, token: usize, success: bool) {
+        if self.executing == Some(token) {
+            self.executing = None;
+            self.done = success;
+        } else if self.pending.is_some_and(|(current, _)| current == token) {
+            self.pending = None;
+        }
+    }
+}
+
+#[cfg(windows)]
+static WORLD_CURSOR_REQUEST: Mutex<WorldCursorRequest> = Mutex::new(WorldCursorRequest { next: 0, pending: None, executing: None, done: false });
+#[cfg(windows)]
+static WORLD_CURSOR_DONE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(super) fn wine_world_cursor_tick() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
+    if !on_wine() || WORLD_CURSOR_DONE.load(Ordering::Acquire) || crate::settings::is_open() || !crate::vehicle::wine_in_play() {
+        return;
+    }
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() || hwnd as usize != raw_input_hwnd() {
+        return;
+    }
+    let token = WORLD_CURSOR_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).request(super::now());
+    if let Some(token) = token
+        && unsafe { PostMessageW(hwnd, WM_WINE_WORLD_CURSOR, token, 0) } == 0
+    {
+        WORLD_CURSOR_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).finish(token, false);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn wine_menu_opened() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
+    if on_wine() {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if !hwnd.is_null() && hwnd as usize == raw_input_hwnd() {
+            unsafe { PostMessageW(hwnd, WM_WINE_WORLD_CURSOR, 0, 0); }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn restore_released_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
+    #[cfg(test)]
+    if with_mock_os(|_| ()).is_some() {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassLongPtrW, GetCursor, GetForegroundWindow, LoadCursorW, SetCursor, GCLP_HCURSOR, IDC_ARROW,
+    };
+    unsafe {
+        if on_wine() && GetForegroundWindow() == hwnd && GetCursor().is_null() {
+            let class_cursor = GetClassLongPtrW(hwnd, GCLP_HCURSOR) as *mut std::ffi::c_void;
+            let cursor = if class_cursor.is_null() {
+                LoadCursorW(std::ptr::null_mut(), IDC_ARROW)
+            } else {
+                class_cursor
+            };
+            if !cursor.is_null() {
+                SetCursor(cursor);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn os_unclip() {
     #[cfg(test)]
     if with_mock_os(|mock| mock.ops.push(MockOsOp::Unclip)).is_some() {
@@ -2530,6 +2643,9 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             os_unclip();
             if hidden_here != 0 {
                 show_cursor_on_this_thread();
+                if on_wine() && (!crate::mapmouse::is_map_active() || crate::settings::is_open()) {
+                    restore_released_cursor(hidden_here as windows_sys::Win32::Foundation::HWND);
+                }
             }
             if prev_hwnd != 0 && hidden_here != prev_hwnd {
                 os_post_cursor_sync(prev_hwnd);
@@ -2583,6 +2699,16 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
+#[cfg(any(windows, test))]
+fn should_hide_map_os_cursor(wine: bool, on_map: bool, wheel_only: bool, menu_open: bool, desktop: bool, foreground_client: bool) -> bool {
+    wine && on_map && !wheel_only && !menu_open && !desktop && foreground_client
+}
+
+#[cfg(any(windows, test))]
+fn map_click_recaptures(desktop: bool, left_down: bool) -> bool {
+    desktop && left_down
+}
+
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -2599,6 +2725,40 @@ pub fn handle_window_message(
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     reconcile_thread_cursor();
+
+    if message == WM_WINE_WORLD_CURSOR && on_wine() {
+        let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+        if wparam == 0 {
+            if foreground && crate::settings::is_open() {
+                let target = hwnd as usize;
+                if owns_capture(target) {
+                    set_capture(hwnd, false);
+                    MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+                } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING
+                    && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+                {
+                    MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+                }
+                restore_released_cursor(hwnd);
+            }
+        } else {
+            let current = WORLD_CURSOR_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).claim(wparam);
+            if current {
+                let eligible = foreground && crate::vehicle::wine_in_play() && !crate::settings::is_open();
+                let success = if !eligible { false } else if is_captured() { true } else if mnk_enabled() && super::maps_keys() {
+                    set_capture(hwnd, true)
+                } else {
+                    unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                    true
+                };
+                WORLD_CURSOR_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).finish(wparam, success);
+                if success {
+                    WORLD_CURSOR_DONE.store(true, Ordering::Release);
+                }
+            }
+        }
+        return true;
+    }
 
     let target = hwnd as usize;
     let cleared_raw_target = if matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY) {
@@ -2632,6 +2792,11 @@ pub fn handle_window_message(
         let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
         last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
     };
+    let map_generation = if matches!(message, wm::WM_KEYDOWN | wm::WM_LBUTTONDOWN) && on_wine() {
+        crate::mapmouse::map_generation()
+    } else {
+        0
+    };
     let on_map = if message == wm::WM_INPUT
         && owns_capture(target)
         && !MAP_RELEASED.load(Ordering::Relaxed)
@@ -2643,6 +2808,18 @@ pub fn handle_window_message(
         crate::mapmouse::is_map_active()
     };
     let menu_open = crate::settings::is_open();
+    // The map draws its own cursor; suppress only the OS image over the client.
+    if message == wm::WM_SETCURSOR && on_wine() {
+        let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
+        if should_hide_map_os_cursor(true, on_map, crate::mapmouse::wheel_only(), menu_open,
+            crate::mapmouse::desktop_mouse(), should_hide_pad_cursor(message, lparam, foreground)) {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
+        }
+        if foreground && !is_captured() && (!on_map || menu_open || crate::mapmouse::desktop_mouse()) {
+            restore_released_cursor(hwnd);
+        }
+    }
     if menu_open {
         if owns_capture(target) {
             set_capture(hwnd, false);
@@ -2660,6 +2837,14 @@ pub fn handle_window_message(
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+            if on_wine() && crate::mapmouse::desktop_mouse() {
+                if map_click_recaptures(true, message == wm::WM_LBUTTONDOWN) {
+                    if crate::mapmouse::set_desktop_mouse(map_generation, false).is_some() {
+                        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                    }
+                }
+                return true;
+            }
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
@@ -2837,6 +3022,9 @@ pub fn handle_window_message(
             false
         }
         wm::WM_SYSKEYDOWN => {
+            if wparam == 0x79 && on_wine() && on_map && !menu_open && !is_captured() {
+                restore_released_cursor(hwnd);
+            }
             // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
             // Release capture when opening the menu and mark it to re-capture on close.
             if wparam == 0x79 /* VK_F10 */ && owns_capture(target) && !menu_open {
@@ -2851,6 +3039,9 @@ pub fn handle_window_message(
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
+                if on_wine() && on_map && !menu_open && !is_captured() {
+                    restore_released_cursor(hwnd);
+                }
                 if owns_capture(target) && !menu_open {
                     set_capture(hwnd, false);
                     MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
@@ -2864,6 +3055,19 @@ pub fn handle_window_message(
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
+                    if on_wine() && on_map && !crate::mapmouse::wheel_only()
+                        && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+                    {
+                        if owns_capture(target) {
+                            set_capture(hwnd, false);
+                        }
+                        match crate::mapmouse::set_desktop_mouse(map_generation, true) {
+                            Some(true) => restore_released_cursor(hwnd),
+                            Some(false) => unsafe { wm::SetCursor(std::ptr::null_mut()); },
+                            None => {}
+                        }
+                        return true;
+                    }
                     if is_captured() {
                         if owns_capture(target) {
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -4699,6 +4903,40 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[test]
+    fn map_os_cursor_is_suppressed_only_for_foreground_map_client() {
+        assert!(should_hide_map_os_cursor(true, true, false, false, false, true));
+        assert!(!should_hide_map_os_cursor(false, true, false, false, false, true));
+        assert!(!should_hide_map_os_cursor(true, false, false, false, false, true));
+        assert!(!should_hide_map_os_cursor(true, true, true, false, false, true));
+        assert!(!should_hide_map_os_cursor(true, true, false, true, false, true));
+        assert!(!should_hide_map_os_cursor(true, true, false, false, true, true));
+        assert!(!should_hide_map_os_cursor(true, true, false, false, false, false));
+    }
+
+    #[test]
+    fn world_cursor_retries_discarded_requests_and_ignores_stale_messages() {
+        let mut state = WorldCursorRequest::default();
+        let first = state.request(0).unwrap();
+        assert_eq!(state.request(1), None);
+        state.finish(first, false);
+        let second = state.request(2).unwrap();
+        let third = state.request(500_002).unwrap();
+        assert!(!state.claim(second));
+        assert!(state.claim(third));
+        assert_eq!(state.request(1_000_000), None);
+        state.finish(third, true);
+        assert!(state.done);
+        assert_eq!(state.request(1_000_000), None);
+    }
+
+    #[test]
+    fn only_a_left_click_reengages_the_map_from_desktop_mode() {
+        assert!(map_click_recaptures(true, true));
+        assert!(!map_click_recaptures(true, false));
+        assert!(!map_click_recaptures(false, true));
     }
 
     #[cfg(windows)]

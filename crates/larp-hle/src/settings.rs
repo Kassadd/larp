@@ -182,6 +182,10 @@ pub(super) fn menu_open() -> bool {
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+    #[cfg(windows)]
+    if open {
+        crate::modules::gameinput::mouse::wine_menu_opened();
+    }
 }
 
 #[cfg(test)]
