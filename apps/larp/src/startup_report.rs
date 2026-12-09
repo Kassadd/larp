@@ -204,6 +204,16 @@ fn scene_sample(message: &str) -> Option<SceneSample> {
     })
 }
 
+fn streaming_refusals(message: &str) -> Option<(u64, u64)> {
+    let text = message.strip_prefix("larp_gpu::pager: streamed memory: ")?;
+    let (budget, tail) = text.split_once(" for the title's budget and ")?;
+    let (arena, _) = tail.split_once(" for room in the arena ")?;
+    Some((
+        budget.split_once(' ')?.0.parse().ok()?,
+        arena.split_once(' ')?.0.parse().ok()?,
+    ))
+}
+
 fn summarize(log: &str) -> Result<String> {
     let mut system: [Option<String>; SYSTEM_FIELDS.len()] = Default::default();
     let mut scene = None;
@@ -213,6 +223,7 @@ fn summarize(log: &str) -> Result<String> {
     let mut events = [None; MARKERS.len()];
     let mut fields = [None; CACHE_FIELDS.len()];
     let mut render_wait = None;
+    let (mut first_refusal, mut budget_refusals, mut arena_refusals) = (None, 0u64, 0u64);
     for raw in log.lines() {
         let line = uncolor(raw);
         let Some((at, rest)) = line
@@ -247,6 +258,12 @@ fn summarize(log: &str) -> Result<String> {
         let Some(message) = rest.trim_start().strip_prefix("INFO ") else {
             continue;
         };
+        if let Some((budget, arena)) = streaming_refusals(message) {
+            // The pager resets the totals after each INFO report; the WARN repeats one window.
+            first_refusal.get_or_insert(at);
+            budget_refusals = budget_refusals.saturating_add(budget);
+            arena_refusals = arena_refusals.saturating_add(arena);
+        }
         if scene.is_none() && events[3].is_some_and(|render| at >= render) {
             scene = scene_sample(message).map(|sample| (at, sample));
         }
@@ -329,6 +346,22 @@ fn summarize(log: &str) -> Result<String> {
             let _ = write!(lines, " | ~{busy}% GPU busy (estimated)");
         }
         lines.push('\n');
+    }
+    lines.push_str("\nStreaming\n");
+    if let Some(at) = first_refusal {
+        let _ = writeln!(
+            lines,
+            "  Refusals reported in the full log: {budget_refusals} for title budget, {arena_refusals} for arena space."
+        );
+        if at >= first {
+            let _ = writeln!(
+                lines,
+                "  First refusal report emitted at +{:.2} s.",
+                secs(at, first)
+            );
+        }
+    } else {
+        lines.push_str("  No refusal counters found.\n");
     }
     lines.push_str("\nSummary\n");
     if scene.is_some() {
@@ -465,6 +498,26 @@ mod tests {
         let partial = summarize(&no_render).unwrap();
         assert!(partial.contains("first 3D activity not determined"));
         assert!(!partial.contains("First 3D sample"));
+    }
+
+    #[test]
+    fn streaming_refusals_sum_info_windows_without_counting_warnings() {
+        let log = format!(
+            "{LOG}{}",
+            concat!(
+                "\x1b[2m2026-12-08T12:05:24Z\x1b[0m INFO larp_gpu::pager: streamed memory: 12 refusals of 1.0 MB in all for the title's budget and 4 of 0.1 MB for room in the arena since the start\r\n",
+                "2026-12-08T12:05:24Z WARN larp_gpu::pager: streamed memory: 12 refusals of 1.0 MB in all for the title's budget and 4 of 0.1 MB for room in the arena since the start\r\n",
+                "2026-12-08T12:06:24Z INFO larp_gpu::pager: streamed memory: 1 refusal of 0.1 MB in all for the title's budget and 2 of 0.2 MB for room in the arena in the last 60 s\n",
+            )
+        );
+        let report = summarize(&log).unwrap();
+        assert!(report.contains("13 for title budget, 6 for arena space"));
+        assert!(report.contains("First refusal report emitted at +1142.82 s."));
+        assert!(
+            summarize(LOG)
+                .unwrap()
+                .contains("No refusal counters found.")
+        );
     }
 
     #[test]

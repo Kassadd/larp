@@ -99,6 +99,8 @@ Timings start at the first timestamped line, not at process launch. The queue ma
 
 The report includes the build, runtime, console profile, hardware model and memory when the log provides them, but does not include launch arguments, the full environment or raw log lines. The first 3D sample is the first periodic frame report after render setup averaging at least 500 draws per frame. It includes FPS and estimated GPU activity when available. It is a heuristic, **not** the first visible frame of the world. Missing milestones are not inferred, and an incomplete log is not reported as a crash.
 
+The Streaming section sums reported refusals across the log, separating the title's budget from arena space. Its timestamp is when the first report was emitted, not when refusals began. Missing counters are not treated as zero.
+
 ---
 
 ## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`
