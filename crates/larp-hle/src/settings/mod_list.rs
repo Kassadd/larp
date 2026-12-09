@@ -1,6 +1,7 @@
 //! Mod discovery, startup load results and the saved decisions for the next run.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -86,12 +87,40 @@ pub(super) static CATALOG: Mutex<Catalog> = Mutex::new(Catalog {
     discover: None, startup: BTreeMap::new(),
 });
 
-fn key(path: &Path) -> String {
-    path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase()
+/// Mod identity ignores case in the basename, not in the path or load order.
+#[cfg(windows)]
+pub fn same_mod_name(left: &OsStr, right: &OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+    let left: Vec<_> = left.encode_wide().collect();
+    let right: Vec<_> = right.encode_wide().collect();
+    // SAFETY: each buffer is readable for its supplied length (a filesystem basename).
+    unsafe { CompareStringOrdinal(left.as_ptr(), left.len() as i32, right.as_ptr(), right.len() as i32, 1) == CSTR_EQUAL }
+}
+
+#[cfg(not(windows))]
+pub fn same_mod_name(left: &OsStr, right: &OsStr) -> bool {
+    // shortcut: approximate Windows ordinal casing on native builds; use a shared Unicode table if exact native parity is needed.
+    fn upcase(c: char) -> char {
+        let mut upper = c.to_uppercase();
+        let first = upper.next().unwrap();
+        if upper.next().is_none() { first } else { c }
+    }
+    match (left.to_str(), right.to_str()) {
+        (Some(left), Some(right)) => left.chars().map(upcase).eq(right.chars().map(upcase)),
+        _ => left == right,
+    }
 }
 
 fn parse(text: &str) -> BTreeSet<String> {
-    text.lines().filter(|line| !line.is_empty()).map(str::to_ascii_lowercase).collect()
+    text.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect()
+}
+
+fn is_disabled(disabled: &BTreeSet<String>, path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        disabled.iter().any(|saved| same_mod_name(name, OsStr::new(saved)))
+    })
 }
 
 impl Catalog {
@@ -115,16 +144,19 @@ impl Catalog {
     }
 
     pub fn enabled(&self, path: &Path) -> bool {
-        !self.disabled.contains(&key(path))
+        !is_disabled(&self.disabled, path)
     }
 
     pub fn toggle(&mut self, at: usize) -> std::io::Result<()> {
         let Some(entry) = self.entries.get(at).filter(|entry| entry.available && !entry.managed) else { return Ok(()) };
         let file = self.file.as_ref().ok_or_else(|| std::io::Error::other("no settings directory"))?;
-        let name = key(&entry.path);
+        let name = entry.path.file_name().and_then(OsStr::to_str)
+            .filter(|name| !name.contains(['\r', '\n']))
+            .ok_or_else(|| std::io::Error::other("mod name cannot be saved as a line of UTF-8 text"))?;
         let mut next = self.disabled.clone();
-        if !next.remove(&name) {
-            next.insert(name);
+        next.retain(|saved| !same_mod_name(OsStr::new(name), OsStr::new(saved)));
+        if next.len() == self.disabled.len() {
+            next.insert(name.to_owned());
         }
         std::fs::create_dir_all(file.parent().unwrap())?;
         super::save(file, &next.iter().map(|name| format!("{name}\n")).collect::<String>())?;
@@ -210,7 +242,7 @@ pub fn start(
     if !blocked && catalog.error.is_none() {
         let disabled = &catalog.disabled;
         let startup = &mut catalog.startup;
-        load(&|path| !disabled.contains(&key(path)), &mut |path, status| {
+        load(&|path| !is_disabled(disabled, path), &mut |path, status| {
             startup.insert(path.to_owned(), status);
         });
         for (path, managed) in &found.0 {
@@ -262,7 +294,8 @@ mod tests {
     fn toggle_persists_and_can_be_undone() {
         let dir = std::env::temp_dir().join(format!("larp-mod-list-{}", std::process::id()));
         let file = dir.join("disabled-mods.txt");
-        let path = PathBuf::from("Example.DLL");
+        let path = PathBuf::from("shared/Мод.DLL");
+        let alternate = PathBuf::from("default/мод.dll");
         let mut catalog = Catalog {
             file: Some(file.clone()),
             entries: vec![Entry { path: path.clone(), shown_path: shown_path(&path), status: "mods.loaded", available: true, managed: false }],
@@ -271,8 +304,15 @@ mod tests {
         catalog.toggle(0).unwrap();
         assert!(!catalog.enabled(&path));
         assert_eq!(catalog.entries[0].status, "mods.loaded");
-        assert_eq!(parse(&std::fs::read_to_string(&file).unwrap()), parse("example.dll\n"));
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(saved, "Мод.DLL\n");
+        catalog.disabled = parse(&saved);
+        assert!(!catalog.enabled(&alternate));
+        assert!(catalog.enabled(Path::new("default/мод.asi")));
+        catalog.disabled.insert("мод.dll".to_owned());
+        catalog.update((vec![(alternate.clone(), false)], vec![]), &mut 0);
         catalog.toggle(0).unwrap();
+        assert!(catalog.enabled(&alternate));
         assert!(catalog.enabled(&path));
         assert!(std::fs::read_to_string(file).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();

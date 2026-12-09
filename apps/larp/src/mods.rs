@@ -16,7 +16,7 @@
 //! - `LARP_HOST_NAME=<file name>` (`host_name`): the main module goes by that name while all of
 //!   the above load, for mods that only start in a host program they know.
 
-use std::collections::HashSet;
+use larp_hle::settings::mod_list::{self, same_mod_name};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -305,20 +305,14 @@ fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Loads the mods of `folders` (each one's `.dll` and `.asi` files, the
-/// folders in search order) with `load`, by file name within a folder, a file
-/// name already seen in an earlier folder skipped, and tells `event` what
-/// happened to each. In a folder with a plugin host larp loads (one that is
-/// not a duplicate of a host in an earlier folder), the `.asi` files wait for
-/// the host's result: left to the host once it has loaded, else loaded by
-/// larp after it, as without a host.
+/// Loads the ordered, deduplicated winners selected by `selected_folders`.
+/// The `.asi` files wait for their host's result: left to the host on success,
+/// otherwise loaded by larp.
 fn load_folders(
     folders: Vec<Vec<PathBuf>>,
     mut load: impl FnMut(&Path) -> Result<(), u32>,
     mut event: impl FnMut(ModEvent),
 ) {
-    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
-    let mut seen: HashSet<String> = HashSet::new();
     let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
         match load(&path) {
             Ok(()) => {
@@ -331,19 +325,11 @@ fn load_folders(
             }
         }
     };
-    for mut files in folders {
-        files.sort();
-        let host = files
-            .iter()
-            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
-            .cloned();
+    for files in folders {
+        let host = files.iter().find(|path| is_asi_host(path)).cloned();
         let mut waiting: Vec<PathBuf> = Vec::new();
         let mut host_loaded = false;
         for path in files {
-            let Some(name) = lower(&path) else { continue };
-            if !seen.insert(name) {
-                continue;
-            }
             if host.is_some() && has_ext(&path, "asi") {
                 waiting.push(path);
             } else if host.as_ref() == Some(&path) {
@@ -382,13 +368,26 @@ fn discover_mod_folders() -> (Vec<Vec<PathBuf>>, Vec<(PathBuf, bool)>) {
     scan_mod_folders(&dirs)
 }
 
+fn is_asi_host(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        ASI_HOSTS.iter().any(|host| name.eq_ignore_ascii_case(host))
+    })
+}
+
 // Resolve priority before applying choices so a disabled name cannot fall back to a duplicate.
 fn mod_groups(mut folders: Vec<Vec<PathBuf>>) -> ModGroups {
-    let mut seen = HashSet::new();
+    let mut seen = Vec::new();
     folders.iter_mut().map(|files| {
         files.sort();
-        files.retain(|path| path.file_name().is_some_and(|name| seen.insert(name.to_string_lossy().to_ascii_lowercase())));
-        let host = files.iter().find(|path| path.file_name().is_some_and(|name| ASI_HOSTS.contains(&name.to_string_lossy().to_ascii_lowercase().as_str()))).cloned();
+        files.retain(|path| {
+            let Some(name) = path.file_name() else { return false };
+            if seen.iter().any(|saved: &std::ffi::OsString| same_mod_name(name, saved)) {
+                return false;
+            }
+            seen.push(name.to_owned());
+            true
+        });
+        let host = files.iter().find(|path| is_asi_host(path)).cloned();
         files.drain(..).map(|path| {
             let owner = if has_ext(&path, "asi") { host.clone() } else { None };
             (path, owner)
@@ -396,7 +395,7 @@ fn mod_groups(mut folders: Vec<Vec<PathBuf>>) -> ModGroups {
     }).collect()
 }
 
-fn discover_mods() -> larp_hle::settings::mod_list::Discovery {
+fn discover_mods() -> mod_list::Discovery {
     let (folders, searched) = discover_mod_folders();
     (mod_groups(folders).into_iter().flatten().map(|(path, host)| (path, host.is_some())).collect(), searched)
 }
@@ -407,7 +406,7 @@ pub fn load_mods() {
     let (folders, searched) = discover_mod_folders();
     let groups = mod_groups(folders);
     let files = groups.iter().flatten().map(|(path, host)| (path.clone(), host.is_some())).collect();
-    larp_hle::settings::mod_list::start(discover_mods, (files, searched), blocked, |enabled, report| {
+    mod_list::start(discover_mods, (files, searched), blocked, |enabled, report| {
         let folders = selected_folders(groups, enabled);
         load_folders(folders, load_library, |event| match event {
             ModEvent::Loaded(dll) => {
@@ -553,10 +552,12 @@ mod load_folders_tests {
         files.iter().map(|f| Path::new(dir).join(f)).collect()
     }
 
-    /// Runs [`load_folders`] with a stand-in loader that fails with error 126
-    /// for the file names in `failing`: the paths it was asked to load, in
-    /// order, and the events.
     fn run(folders: Vec<Vec<PathBuf>>, failing: &[&str]) -> (Vec<PathBuf>, Vec<ModEvent>) {
+        run_selected(selected_folders(mod_groups(folders), &|_| true), failing)
+    }
+
+    /// Return the selected paths in load order and the events from a stand-in loader.
+    fn run_selected(folders: Vec<Vec<PathBuf>>, failing: &[&str]) -> (Vec<PathBuf>, Vec<ModEvent>) {
         let mut asked = Vec::new();
         let mut events = Vec::new();
         load_folders(
@@ -597,7 +598,7 @@ mod load_folders_tests {
         let empty = root.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         let (folders, searched) = scan_mod_folders(&[first.clone(), missing.clone(), second.clone(), empty.clone()]);
-        let selected = run(selected_folders(mod_groups(folders), &|_| true), &[]).0;
+        let selected = run(folders, &[]).0;
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(searched, vec![(first.clone(), true), (missing, false), (second.clone(), true), (empty, true)]);
         assert_eq!(selected, vec![first.join("Mod.DLL"), second.join("other.asi")]);
@@ -628,12 +629,20 @@ mod load_folders_tests {
             folder("shared", &["ViceHook.dll", "Plugin.asi"]),
             folder("default", &["vicehook.dll", "Other.asi"]),
         ]);
-        assert_eq!(run(selected_folders(groups(), &|_| true), &[]).0,
+        assert_eq!(run_selected(selected_folders(groups(), &|_| true), &[]).0,
             paths(&["shared/ViceHook.dll", "default/Other.asi"]));
-        assert_eq!(run(selected_folders(groups(), &|p| p.file_name().unwrap() != "ViceHook.dll"), &[]).0,
+        assert_eq!(run_selected(selected_folders(groups(), &|p| p.file_name().unwrap() != "ViceHook.dll"), &[]).0,
             paths(&["default/Other.asi"]));
-        assert_eq!(run(selected_folders(groups(), &|_| true), &["ViceHook.dll"]).0,
+        assert_eq!(run_selected(selected_folders(groups(), &|_| true), &["ViceHook.dll"]).0,
             paths(&["shared/ViceHook.dll", "shared/Plugin.asi", "default/Other.asi"]));
+    }
+
+    #[test]
+    fn unicode_duplicates_keep_folder_priority_without_fallback() {
+        let groups = || mod_groups(vec![folder("shared", &["Мод.DLL"]), folder("default", &["мод.dll"])]);
+        assert_eq!(run_selected(selected_folders(groups(), &|_| true), &[]).0, paths(&["shared/Мод.DLL"]));
+        let selected = selected_folders(groups(), &|path| path.file_name().unwrap() != "Мод.DLL");
+        assert!(run_selected(selected, &[]).0.is_empty());
     }
 
     #[test]
