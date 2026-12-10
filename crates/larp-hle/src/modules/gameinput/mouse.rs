@@ -2303,6 +2303,8 @@ pub(crate) fn on_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: Both names are static NUL-terminated strings. ntdll stays loaded,
+        // and the export is only looked up with a non-null module handle, never called.
         unsafe {
             let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
             !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
@@ -2364,12 +2366,15 @@ pub(super) fn wine_world_cursor_tick() {
     if !on_wine() || WORLD_CURSOR_DONE.load(Ordering::Acquire) || crate::settings::is_open() || !crate::vehicle::wine_in_play() {
         return;
     }
+    // SAFETY: This query takes no arguments; its result is an opaque handle.
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() || hwnd as usize != raw_input_hwnd() {
         return;
     }
     let token = WORLD_CURSOR_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).request(super::now());
     if let Some(token) = token
+        // SAFETY: hwnd matched the registered input window; the message carries
+        // only integers, so posting asynchronously borrows no memory.
         && unsafe { PostMessageW(hwnd, WM_WINE_WORLD_CURSOR, token, 0) } == 0
     {
         WORLD_CURSOR_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).finish(token, false);
@@ -2380,8 +2385,11 @@ pub(super) fn wine_world_cursor_tick() {
 pub(crate) fn wine_menu_opened() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
     if on_wine() {
+        // SAFETY: This query takes no arguments; its result is an opaque handle.
         let hwnd = unsafe { GetForegroundWindow() };
         if !hwnd.is_null() && hwnd as usize == raw_input_hwnd() {
+            // SAFETY: hwnd matched the registered input window; both message
+            // parameters are integer sentinels, not pointers into caller memory.
             unsafe { PostMessageW(hwnd, WM_WINE_WORLD_CURSOR, 0, 0); }
         }
     }
@@ -2396,6 +2404,9 @@ fn restore_released_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClassLongPtrW, GetCursor, GetForegroundWindow, LoadCursorW, SetCursor, GCLP_HCURSOR, IDC_ARROW,
     };
+    // SAFETY: hwnd is an opaque window handle; the class query uses GCLP_HCURSOR.
+    // A null module with IDC_ARROW selects a shared system cursor, and SetCursor
+    // receives only a non-null cursor handle returned by Win32.
     unsafe {
         if on_wine() && GetForegroundWindow() == hwnd && GetCursor().is_null() {
             let class_cursor = GetClassLongPtrW(hwnd, GCLP_HCURSOR) as *mut std::ffi::c_void;
@@ -2727,6 +2738,7 @@ pub fn handle_window_message(
     reconcile_thread_cursor();
 
     if message == WM_WINE_WORLD_CURSOR && on_wine() {
+        // SAFETY: The query takes no arguments, and the handle is only compared.
         let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
         if wparam == 0 {
             if foreground && crate::settings::is_open() {
@@ -2748,6 +2760,7 @@ pub fn handle_window_message(
                 let success = if !eligible { false } else if is_captured() { true } else if mnk_enabled() && super::maps_keys() {
                     set_capture(hwnd, true)
                 } else {
+                    // SAFETY: NULL is Win32's documented value for hiding the cursor.
                     unsafe { wm::SetCursor(std::ptr::null_mut()) };
                     true
                 };
@@ -2810,9 +2823,11 @@ pub fn handle_window_message(
     let menu_open = crate::settings::is_open();
     // The map draws its own cursor; suppress only the OS image over the client.
     if message == wm::WM_SETCURSOR && on_wine() {
+        // SAFETY: The query takes no arguments, and the handle is only compared.
         let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
         if should_hide_map_os_cursor(true, on_map, crate::mapmouse::wheel_only(), menu_open,
             crate::mapmouse::desktop_mouse(), should_hide_pad_cursor(message, lparam, foreground)) {
+            // SAFETY: NULL is Win32's documented value for hiding the cursor.
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return true;
         }
@@ -2840,6 +2855,7 @@ pub fn handle_window_message(
             if on_wine() && crate::mapmouse::desktop_mouse() {
                 if map_click_recaptures(true, message == wm::WM_LBUTTONDOWN) {
                     if crate::mapmouse::set_desktop_mouse(map_generation, false).is_some() {
+                        // SAFETY: NULL is Win32's documented value for hiding the cursor.
                         unsafe { wm::SetCursor(std::ptr::null_mut()) };
                     }
                 }
@@ -3063,7 +3079,10 @@ pub fn handle_window_message(
                         }
                         match crate::mapmouse::set_desktop_mouse(map_generation, true) {
                             Some(true) => restore_released_cursor(hwnd),
-                            Some(false) => unsafe { wm::SetCursor(std::ptr::null_mut()); },
+                            Some(false) => {
+                                // SAFETY: NULL is Win32's documented value for hiding the cursor.
+                                unsafe { wm::SetCursor(std::ptr::null_mut()); }
+                            },
                             None => {}
                         }
                         return true;
