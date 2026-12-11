@@ -40,11 +40,6 @@ pub unsafe fn install(image: &LoadedImage) {
 }
 
 pub(in crate::settings) fn title_language() -> Option<&'static str> {
-    if std::env::var_os(larp_core::i18n::LANGUAGE).is_some_and(|v| !v.is_empty())
-        || larp_core::i18n::has_explicit_language()
-    {
-        return None;
-    }
     let get = GET_CURRENT_LANGUAGE.get()?;
     let mut result = 0;
     let mut call = LanguageCall {
@@ -75,7 +70,7 @@ const fn hash(tag: &str) -> u32 {
 
 fn supported_language(value: u32) -> Option<&'static str> {
     const TAGS: &[&str] = &[
-        "en", "de", "fr", "es", "es-mx", "pl", "pt", "pt-br", "ru", "tr", "zh-cn", "zh-tw",
+        "en", "de", "fr", "es", "es-mx", "it", "pl", "pt", "pt-br", "ru", "tr", "zh-cn", "zh-tw",
     ];
     TAGS.iter()
         .find(|tag| value == hash(tag))
@@ -90,6 +85,7 @@ mod tests {
     fn title_hashes_use_supported_catalogs_only() {
         assert_eq!(supported_language(0x0865_9ed8), Some("en"));
         assert_eq!(supported_language(hash("es-mx")), Some("es"));
+        assert_eq!(supported_language(hash("it")), Some("it"));
         assert_eq!(supported_language(hash("pt")), Some("pt-BR"));
         assert_eq!(supported_language(hash("zh-tw")), Some("zh-TW"));
         assert_eq!(supported_language(hash("ja")), None);

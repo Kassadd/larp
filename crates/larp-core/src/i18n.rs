@@ -25,7 +25,8 @@ include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
 const UNSET: usize = usize::MAX;
 static SELECTED: AtomicUsize = AtomicUsize::new(UNSET);
-static EXPLICIT: AtomicBool = AtomicBool::new(false);
+static STARTUP: AtomicUsize = AtomicUsize::new(UNSET);
+static COMMAND_LINE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static SCOPED: Cell<Option<usize>> = const { Cell::new(None) };
@@ -83,6 +84,10 @@ pub fn language_name(tag: &str) -> Option<&'static str> {
     find_index(tag).map(|idx| CATALOGS[idx].name)
 }
 
+pub fn system_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("auto") || tag.eq_ignore_ascii_case("system")
+}
+
 fn select_index<T: AsRef<str>>(
     explicit: Option<&str>,
     env: Option<&str>,
@@ -92,7 +97,7 @@ fn select_index<T: AsRef<str>>(
         s.map(str::trim).filter(|tag| !tag.is_empty())
     }
     let idx = match non_empty(explicit).or_else(|| non_empty(env)) {
-        Some(tag) if !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system") => find_index(tag),
+        Some(tag) if !system_tag(tag) => find_index(tag),
         _ => system.into_iter().find_map(|tag| find_index(tag.as_ref())),
     };
     idx.unwrap_or(ENGLISH)
@@ -100,26 +105,33 @@ fn select_index<T: AsRef<str>>(
 
 pub fn initialize(explicit: Option<&str>) {
     let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
-    EXPLICIT.store(
-        specified.is_some_and(|tag| !tag.eq_ignore_ascii_case("auto") && !tag.eq_ignore_ascii_case("system")),
-        Ordering::Release,
-    );
     let env = specified.is_none().then(|| std::env::var(LANGUAGE).ok()).flatten();
+    let env = env.as_deref().map(str::trim).filter(|tag| system_tag(tag) || find_index(tag).is_some());
     let system = std::iter::once_with(system_languages).flatten();
-    let idx = select_index(specified, env.as_deref(), system);
+    let idx = select_index(specified, env, system);
+    let preferred = specified.is_some() || env.is_some();
+    COMMAND_LINE.store(specified.is_some(), Ordering::Release);
+    STARTUP.store(if preferred { idx } else { UNSET }, Ordering::Release);
     SELECTED.store(idx, Ordering::Release);
 }
 
-/// Whether `--lang` explicitly fixed a display language at startup.
-pub fn has_explicit_language() -> bool {
-    EXPLICIT.load(Ordering::Acquire)
+/// Whether a nonempty `--lang` was supplied, including `auto`.
+pub fn has_command_line_language() -> bool {
+    COMMAND_LINE.load(Ordering::Acquire)
+}
+
+/// Whether the command line or environment selected a language at startup.
+pub fn has_startup_language() -> bool {
+    STARTUP.load(Ordering::Acquire) != UNSET
 }
 
 /// Switches the active language at runtime (for example from the F10 settings menu).
-/// Passing `None`, `"auto"`, or `"system"` falls back to the OS language.
+/// `None` restores the startup preference, or the OS language if none was given.
 pub fn set_language(tag: Option<&str>) {
+    let startup = STARTUP.load(Ordering::Acquire);
     let idx = match tag.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) if !t.eq_ignore_ascii_case("auto") && !t.eq_ignore_ascii_case("system") => {
+        None if startup != UNSET => startup,
+        Some(t) if !system_tag(t) => {
             find_index(t).unwrap_or(ENGLISH)
         }
         _ => system_languages().into_iter().find_map(|t| find_index(&t)).unwrap_or(ENGLISH),
@@ -334,7 +346,7 @@ mod tests {
     #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];
-        assert_eq!(CATALOGS.len(), 10, "expected 10 bundled languages");
+        assert_eq!(CATALOGS.len(), 11, "expected 11 bundled languages");
         let mut seen_names = Vec::<&str>::new();
         for locale in CATALOGS {
             for id in std::iter::once(locale.tag).chain(locale.aliases.iter().copied()) {
