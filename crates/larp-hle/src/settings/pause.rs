@@ -26,34 +26,61 @@ static READ_STREAM: OnceLock<ReadStream> = OnceLock::new();
 static STREAMS: Mutex<Vec<(Box<[u64; 6]>, Vec<u8>)>> = Mutex::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Why the pause menu's hooks were not installed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallError {
+    /// Installation stopped before the title could use a hook, and every hook
+    /// it had written was put back. The title can run without the pause menu's
+    /// entry.
+    Skipped(&'static str),
+    /// A hook failed and at least one earlier hook could not be undone, so the
+    /// title's code is still partly patched and the title must not start.
+    IncompleteRollback(&'static str),
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Skipped(why) => write!(f, "{why}"),
+            Self::IncompleteRollback(why) => {
+                write!(f, "{why}; an earlier hook could not be undone")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InstallError {}
+
 /// Installs the action receiver before the title executes.
 ///
 /// # Safety
 ///
 /// The image must be the mapped, relocated Series 1.0.2.1 build. No title
 /// thread may use the resources or the script event slot until this returns.
-pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
+pub unsafe fn install(image: &LoadedImage) -> Result<(), InstallError> {
     if READ_STREAM.get().is_some() {
-        return Err("pause resource reader already configured");
+        return Err(InstallError::Skipped(
+            "pause resource reader already configured",
+        ));
     }
     // Every address and every byte the hooks rely on, before anything is written.
     let read = image
         .code_address(READ_STREAM_RVA)
-        .map_err(|_| "invalid RBF stream reader")?;
+        .map_err(|_| InstallError::Skipped("invalid RBF stream reader"))?;
     let destructor = image
         .code_address(DESTRUCTOR_RVA)
-        .map_err(|_| "invalid RBF reader destructor")?;
+        .map_err(|_| InstallError::Skipped("invalid RBF reader destructor"))?;
     let text = image
         .code_address(TEXT_RVA)
-        .map_err(|_| "invalid UI text resolver")?;
+        .map_err(|_| InstallError::Skipped("invalid UI text resolver"))?;
     let constructor = image
         .code_address(CONSTRUCTOR_RVA)
-        .map_err(|_| "invalid RBF constructor")?;
+        .map_err(|_| InstallError::Skipped("invalid RBF constructor"))?;
     let mut sites = [0usize; 2];
     for (site, rva) in sites.iter_mut().zip(CONSTRUCTOR_CALLS) {
         *site = image
             .code_address(rva)
-            .map_err(|_| "invalid RBF constructor call")?;
+            .map_err(|_| InstallError::Skipped("invalid RBF constructor call"))?;
     }
     // SAFETY: mapped code of the identified build, only read here.
     let code = |at: usize, len: usize| {
@@ -64,7 +91,8 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
         &code(text, TEXT_PROLOGUE.len()),
         &sites.map(|site| (site, code(site, 5))),
         constructor,
-    )?;
+    )
+    .map_err(InstallError::Skipped)?;
     // Then the hooks, as one transaction: when one fails, the code of the
     // ones before it is put back, so the title is left as it was and a later
     // install can try again.
@@ -130,10 +158,11 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
     })?;
     // SAFETY: this is the stream's read function on the identified build.
     let read = unsafe { std::mem::transmute::<usize, ReadStream>(read) };
-    // Checked unset above; install runs once, before the title.
-    READ_STREAM
-        .set(read)
-        .map_err(|_| "pause resource reader already configured")?;
+    // Checked unset above. If it were not, the hooks just placed could not be
+    // undone, so say so rather than start the title half patched.
+    READ_STREAM.set(read).map_err(|_| {
+        InstallError::IncompleteRollback("pause resource reader already configured")
+    })?;
     ACTIVE.store(true, Ordering::Release);
     // The pause menu's own open event, through the shared dispatcher.
     crate::scriptevents::register(takes_event);
@@ -182,12 +211,14 @@ type Step<'a> = (
 
 /// Writes `steps` in order. When one fails, its own bytes (should they have
 /// changed) and then every earlier step's are put back as `read` found them,
-/// newest first, before its error is returned.
+/// newest first. Every restore is attempted, so one failure does not leave
+/// older hooks in place; a failed restore makes the result
+/// [`InstallError::IncompleteRollback`].
 fn apply_all(
     steps: Vec<Step<'_>>,
     read: &dyn Fn(usize, usize) -> Vec<u8>,
     restore: &dyn Fn(usize, &[u8]) -> bool,
-) -> Result<(), &'static str> {
+) -> Result<(), InstallError> {
     let mut done: Vec<(usize, Vec<u8>)> = Vec::new();
     for (at, len, write) in steps {
         let before = read(at, len);
@@ -195,12 +226,17 @@ fn apply_all(
             if read(at, len) != before {
                 done.push((at, before));
             }
+            let mut restored_all = true;
             for (at, original) in done.iter().rev() {
-                if !restore(*at, original) {
-                    return Err("pause menu: a hook failed and an earlier one could not be undone");
-                }
+                // `&=` keeps going: a restore that fails must not keep older
+                // hooks from being put back.
+                restored_all &= restore(*at, original);
             }
-            return Err(why);
+            return Err(if restored_all {
+                InstallError::Skipped(why)
+            } else {
+                InstallError::IncompleteRollback(why)
+            });
         }
         done.push((at, before));
     }
@@ -405,13 +441,14 @@ mod tests {
     }
 
     /// Runs the four steps over `memory`, the one at `failing` failing (after
-    /// writing over its bytes when `dirty`), and whether restores succeed.
+    /// writing over its bytes when `dirty`), and the restore of the step at
+    /// `fail_restore` failing without writing anything back.
     fn run(
         memory: &RefCell<Vec<u8>>,
         failing: Option<usize>,
         dirty: bool,
-        restores: bool,
-    ) -> (Result<(), &'static str>, Vec<usize>) {
+        fail_restore: Option<usize>,
+    ) -> (Result<(), InstallError>, Vec<usize>) {
         let ran = RefCell::new(Vec::new());
         let steps: Vec<Step<'_>> = SITES
             .iter()
@@ -435,10 +472,12 @@ mod tests {
             .collect();
         let read = |at: usize, len: usize| memory.borrow()[at..at + len].to_vec();
         let restore = |at: usize, original: &[u8]| {
-            restores && {
-                memory.borrow_mut()[at..at + original.len()].copy_from_slice(original);
-                true
+            let site = SITES.iter().position(|&(site, _)| site == at);
+            if site.is_some() && site == fail_restore {
+                return false;
             }
+            memory.borrow_mut()[at..at + original.len()].copy_from_slice(original);
+            true
         };
         let result = apply_all(steps, &read, &restore);
         (result, ran.into_inner())
@@ -447,7 +486,7 @@ mod tests {
     #[test]
     fn every_hook_goes_in_when_none_fails() {
         let memory = RefCell::new(code());
-        let (result, ran) = run(&memory, None, false, true);
+        let (result, ran) = run(&memory, None, false, None);
         assert_eq!(result, Ok(()));
         assert_eq!(ran, [0, 1, 2, 3]);
         for (at, len) in SITES {
@@ -460,8 +499,12 @@ mod tests {
         for failing in 0..SITES.len() {
             for dirty in [false, true] {
                 let memory = RefCell::new(code());
-                let (result, ran) = run(&memory, Some(failing), dirty, true);
-                assert_eq!(result, Err("injected"), "step {failing}");
+                let (result, ran) = run(&memory, Some(failing), dirty, None);
+                assert_eq!(
+                    result,
+                    Err(InstallError::Skipped("injected")),
+                    "step {failing}"
+                );
                 assert_eq!(
                     ran,
                     (0..=failing).collect::<Vec<_>>(),
@@ -477,12 +520,24 @@ mod tests {
     }
 
     #[test]
-    fn an_undo_that_fails_is_reported() {
+    fn an_undo_that_fails_is_reported_and_older_hooks_are_still_put_back() {
+        // The third hook fails to install and the second cannot be undone.
         let memory = RefCell::new(code());
-        let (result, _) = run(&memory, Some(2), false, false);
+        let (result, ran) = run(&memory, Some(2), false, Some(1));
+        assert_eq!(result, Err(InstallError::IncompleteRollback("injected")));
+        assert_eq!(ran, [0, 1, 2]);
+        let (first, first_len) = SITES[0];
         assert_eq!(
-            result,
-            Err("pause menu: a hook failed and an earlier one could not be undone")
+            &memory.borrow()[first..first + first_len],
+            &code()[first..first + first_len],
+            "the first hook must be put back after the second could not be"
+        );
+        let (second, second_len) = SITES[1];
+        assert!(
+            memory.borrow()[second..second + second_len]
+                .iter()
+                .all(|&b| b == 0xe9),
+            "the hook whose restore failed is still installed"
         );
     }
 
