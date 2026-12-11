@@ -839,9 +839,15 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
-        if o.def.target != Target::Language || (o.env.is_none() && o.running.is_some()) {
-            ours(o.def.target, o.written());
+        if o.def.target == Target::Language {
+            if larp_core::i18n::has_command_line_language() {
+                o.running = None;
+            }
+            if o.env.is_some() || o.running.is_none() {
+                continue;
+            }
         }
+        ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
         .iter()

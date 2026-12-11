@@ -106,10 +106,10 @@ fn select_index<T: AsRef<str>>(
 pub fn initialize(explicit: Option<&str>) {
     let specified = explicit.map(str::trim).filter(|tag| !tag.is_empty());
     let env = specified.is_none().then(|| std::env::var(LANGUAGE).ok()).flatten();
-    let env = env.as_deref().map(str::trim).filter(|tag| system_tag(tag) || find_index(tag).is_some());
+    let env = env.as_deref().map(str::trim);
     let system = std::iter::once_with(system_languages).flatten();
     let idx = select_index(specified, env, system);
-    let preferred = specified.is_some() || env.is_some();
+    let preferred = specified.is_some() || env.is_some_and(|tag| system_tag(tag) || find_index(tag).is_some());
     COMMAND_LINE.store(specified.is_some(), Ordering::Release);
     STARTUP.store(if preferred { idx } else { UNSET }, Ordering::Release);
     SELECTED.store(idx, Ordering::Release);
